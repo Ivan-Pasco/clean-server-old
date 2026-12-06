@@ -258,7 +258,7 @@ jobs:
       - name: Checkout foundation specs (clean-language-spec repo)
         uses: actions/checkout@v4
         with:
-          repository: Ivan-Pasco/clean-language-spec
+          repository: Ivan-Pasco/clean-language-spec-old
           token: ${{ secrets.SPEC_REPO_TOKEN }}
           path: clean-language-spec
           sparse-checkout: |
@@ -394,7 +394,7 @@ jobs:
       - name: Checkout foundation specs (clean-language-spec repo)
         uses: actions/checkout@v4
         with:
-          repository: Ivan-Pasco/clean-language-spec
+          repository: Ivan-Pasco/clean-language-spec-old
           token: ${{ secrets.SPEC_REPO_TOKEN }}
           path: clean-language-spec
           # Only paths under foundation/ are consumed. sparse-checkout keeps
