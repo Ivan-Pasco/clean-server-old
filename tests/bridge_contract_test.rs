@@ -95,17 +95,9 @@ fn expand_return_type(t: &str) -> Option<&str> {
     }
 }
 
-fn single_import_wat(
-    module: &str,
-    name: &str,
-    params: &[String],
-    returns: &str,
-) -> String {
+fn single_import_wat(module: &str, name: &str, params: &[String], returns: &str) -> String {
     let mut wat = format!("(module\n  (import \"{}\" \"{}\" (func", module, name);
-    let wasm_params: Vec<&str> = params
-        .iter()
-        .flat_map(|t| expand_param_type(t))
-        .collect();
+    let wasm_params: Vec<&str> = params.iter().flat_map(|t| expand_param_type(t)).collect();
     if !wasm_params.is_empty() {
         wat.push_str(" (param");
         for p in &wasm_params {

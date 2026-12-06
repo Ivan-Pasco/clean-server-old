@@ -541,7 +541,12 @@ impl H {
     fn decode_integer(&mut self, json: &str) -> i64 {
         let ptr = self.decode(json);
         assert!(ptr > 0, "decode of {} failed", json);
-        assert_eq!(h_tag(self, ptr), 1, "{} must decode as integer (tag 1)", json);
+        assert_eq!(
+            h_tag(self, ptr),
+            1,
+            "{} must decode as integer (tag 1)",
+            json
+        );
         self.read_i64(ptr as usize + 4)
     }
 }

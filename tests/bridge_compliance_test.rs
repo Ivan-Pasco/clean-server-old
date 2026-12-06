@@ -132,18 +132,10 @@ fn expand_return_type(t: &str) -> Option<&str> {
 }
 
 /// Generate a single WAT import declaration line for the given function.
-fn generate_wat_import(
-    module: &str,
-    name: &str,
-    params: &[String],
-    returns: &str,
-) -> String {
+fn generate_wat_import(module: &str, name: &str, params: &[String], returns: &str) -> String {
     let mut import = format!("  (import \"{}\" \"{}\" (func", module, name);
 
-    let wasm_params: Vec<&str> = params
-        .iter()
-        .flat_map(|t| expand_param_type(t))
-        .collect();
+    let wasm_params: Vec<&str> = params.iter().flat_map(|t| expand_param_type(t)).collect();
 
     if !wasm_params.is_empty() {
         import.push_str(" (param");

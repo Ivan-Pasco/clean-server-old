@@ -57,6 +57,7 @@ TIER2_FILES=(
   jobs_worker_test.rs
   storage_write_cap_test.rs
   req_ip_bridge_test.rs
+  integer_i64_abi_test.rs
 )
 
 TIER3_FILES=(

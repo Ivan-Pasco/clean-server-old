@@ -1794,7 +1794,12 @@ mod tests {
         .unwrap();
         let mut store = Store::new(&engine, WasmState::new(create_shared_router()));
         let instance = Instance::new(&mut store, &module, &[]).unwrap();
-        for name in ["returns_i64", "returns_i32", "returns_f64", "returns_nothing"] {
+        for name in [
+            "returns_i64",
+            "returns_i32",
+            "returns_f64",
+            "returns_nothing",
+        ] {
             let outcome = call_export_discarding_result(&mut store, &instance, name);
             assert!(matches!(outcome, Some(Ok(()))), "{} must be callable", name);
         }

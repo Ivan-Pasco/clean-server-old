@@ -129,6 +129,7 @@ jobs:
           - jobs_worker_test
           - storage_write_cap_test
           - req_ip_bridge_test
+          - integer_i64_abi_test
     steps:
       - uses: actions/checkout@v4
 
