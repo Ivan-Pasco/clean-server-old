@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 
 const WAT: &str = r#"
 (module
+  ;; Updated: convergence decision 2.9 — maxAttempts, delay, timeout are i64
   (import "env" "_job_register"
-    (func $register (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+    (func $register (param i32 i32 i32 i32 i64 i32 i32 i64 i64 i32 i32)))
   (memory (export "memory") 2)
   (global $heap (export "__heap_ptr") (mut i32) (i32.const 4096))
   (func (export "malloc") (param $size i32) (result i32)
@@ -32,11 +33,11 @@ const WAT: &str = r#"
   (func (export "_start")
     ;; slow: 1 attempt, 1 s timeout, queue "reports"
     (call $register (i32.const 100) (i32.const 4) (i32.const 120) (i32.const 12)
-      (i32.const 1) (i32.const 200) (i32.const 5) (i32.const 0) (i32.const 1)
+      (i64.const 1) (i32.const 200) (i32.const 5) (i64.const 0) (i64.const 1)
       (i32.const 220) (i32.const 7))
     ;; fast: 1 attempt, no timeout, queue "mail"
     (call $register (i32.const 140) (i32.const 4) (i32.const 160) (i32.const 12)
-      (i32.const 1) (i32.const 200) (i32.const 5) (i32.const 0) (i32.const 0)
+      (i64.const 1) (i32.const 200) (i32.const 5) (i64.const 0) (i64.const 0)
       (i32.const 240) (i32.const 4)))
   ;; Never returns on its own.
   (func (export "slow_handler") (result i32)

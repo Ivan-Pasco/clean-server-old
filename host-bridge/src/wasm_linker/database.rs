@@ -982,11 +982,11 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
 
     // _db_run_migrations - Apply all pending registered migrations in version order.
     // Args: none
-    // Returns: count of migrations applied (i32 >= 0), or -1 on error
+    // Returns: count of migrations applied (i64 >= 0), or -1 on error
     linker.func_wrap(
         "env",
         "_db_run_migrations",
-        |caller: Caller<'_, S>| -> i32 {
+        |caller: Caller<'_, S>| -> i64 {
             let db_bridge = match caller.data().db_bridge() {
                 Some(db) => db,
                 None => {
@@ -1008,7 +1008,7 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
                         v.get("data")
                             .and_then(|d| d.get("applied"))
                             .and_then(|a| a.as_i64())
-                            .unwrap_or(0) as i32
+                            .unwrap_or(0)
                     } else {
                         error!("_db_run_migrations: Failed: {:?}", v.get("err"));
                         -1

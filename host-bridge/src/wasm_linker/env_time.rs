@@ -287,7 +287,7 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
     linker.func_wrap(
         "env",
         "_time_add",
-        |mut caller: Caller<'_, S>, ts: f64, amount: i32, unit_ptr: i32, unit_len: i32| -> f64 {
+        |mut caller: Caller<'_, S>, ts: f64, amount: i64, unit_ptr: i32, unit_len: i32| -> f64 {
             let unit = read_raw_string(&mut caller, unit_ptr, unit_len).unwrap_or_default();
             time_add(ts, amount, &unit)
         },
@@ -566,23 +566,28 @@ fn add_months(ts: f64, months: i64) -> f64 {
         Some(dt) => dt,
         None => return f64::NAN,
     };
+    // More months than u32 holds is far past chrono's date range: NaN.
+    let count = match u32::try_from(months.unsigned_abs()) {
+        Ok(c) => chrono::Months::new(c),
+        Err(_) => return f64::NAN,
+    };
     let moved = if months >= 0 {
-        dt.checked_add_months(chrono::Months::new(months as u32))
+        dt.checked_add_months(count)
     } else {
-        dt.checked_sub_months(chrono::Months::new(months.unsigned_abs() as u32))
+        dt.checked_sub_months(count)
     };
     moved.map(|d| unix_seconds(&d)).unwrap_or(f64::NAN)
 }
 
 /// `time.add`: `ts` plus `amount` units. Unknown units yield NaN.
-fn time_add(ts: f64, amount: i32, unit: &str) -> f64 {
+fn time_add(ts: f64, amount: i64, unit: &str) -> f64 {
     let unit = unit.trim().to_ascii_lowercase();
     if let Some(secs) = fixed_unit_seconds(&unit) {
-        return ts + f64::from(amount) * secs;
+        return ts + amount as f64 * secs;
     }
     match unit.as_str() {
-        "months" => add_months(ts, i64::from(amount)),
-        "years" => add_months(ts, i64::from(amount) * 12),
+        "months" => add_months(ts, amount),
+        "years" => add_months(ts, amount.saturating_mul(12)),
         _ => f64::NAN,
     }
 }
@@ -779,6 +784,11 @@ mod tests {
             time_parse("2025-02-28T00:00:00Z")
         );
         assert_eq!(time_add(jan31, 90, "seconds"), jan31 + 90.0);
+        // amount is a 64-bit integer (decision 2.9): past 2^31 it is exact,
+        // and a month count past chrono's range is NaN, not a wrapped value.
+        assert_eq!(time_add(0.0, 3_000_000_000, "seconds"), 3_000_000_000.0);
+        assert!(time_add(jan31, (1_i64 << 32) + 1, "months").is_nan());
+        assert!(time_add(jan31, i64::MAX, "years").is_nan());
         assert_eq!(time_add(jan31, 2, "minutes"), jan31 + 120.0);
         assert_eq!(time_add(jan31, 3, "hours"), jan31 + 10_800.0);
         assert_eq!(time_add(jan31, 1, "days"), jan31 + 86_400.0);

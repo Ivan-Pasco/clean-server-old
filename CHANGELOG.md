@@ -5,6 +5,30 @@ All notable changes to Clean Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.134] — user-facing integers on i64 bridges (breaking)
+
+### Changed (ABI-breaking)
+
+- Bridges that carry a value a Clean program sees as an `integer` now take
+  or return WASM `i64` (registry designator `"integer"`, decision 2.9):
+  `_req_param_int`, `_auth_user_id` (results), `_http_redirect_route`
+  (status), `_http_listen_on` and `_mcp_http_serve` (port),
+  `_cors_configure` (max age), `_rate_limit_configure` (limit, window),
+  `_http_set_cache` (seconds), `_sse_retry` (ms), `_job_register`
+  (attempts, delay, timeout), `_job_current_attempt`, `_job_retry_after`,
+  `_db_run_migrations` (count) and `_time_add` (amount). Modules built
+  against the 32-bit form of these imports no longer link.
+- User ids are 64-bit end to end: sessions, JWT and session identities,
+  `_auth_set_session`, `_auth_is_owner` and reset tokens keep ids past 2^31
+  (reset tokens rejected them before).
+- Values past 2^32 are never wrapped: an out-of-range port or redirect
+  status is rejected (-1), CORS max age and rate-limit values saturate,
+  and `_time_add` with more months than chrono supports gives NaN.
+- Imports the compiler emits with a fixed signature (`_http_respond`,
+  `_res_status`, `_http_listen`, `_db_execute`, `_session_store`,
+  `_crypto_random_*`, `http_set_timeout`, ...) stay `i32` until the
+  compiler emits them as i64.
+
 ## [1.9.133] — 64-bit integer bridge ABI (breaking)
 
 ### Changed (ABI-breaking)

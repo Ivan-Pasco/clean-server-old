@@ -51,8 +51,9 @@ fn job_bridge_functions_are_all_registered() {
     // _job_register(name_ptr, name_len, handler_ptr, handler_len, maxAttempts,
     //               backoff_ptr, backoff_len, delay, timeout, queue_ptr, queue_len) -> void
     probe!(
+        // Updated: convergence decision 2.9 — maxAttempts, delay, timeout are i64
         "_job_register",
-        "(param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)",
+        "(param i32 i32 i32 i32 i64 i32 i32 i64 i64 i32 i32)",
         ""
     );
 
@@ -82,11 +83,12 @@ fn job_bridge_functions_are_all_registered() {
     // _job_current_args() -> i32
     probe!("_job_current_args", "", "(result i32)");
 
-    // _job_current_attempt() -> i32
-    probe!("_job_current_attempt", "", "(result i32)");
+    // _job_current_attempt() -> i64 (Updated: convergence decision 2.9)
+    probe!("_job_current_attempt", "", "(result i64)");
 
     // _job_retry_after(delay_seconds) -> void
-    probe!("_job_retry_after", "(param i32)", "");
+    // Updated: convergence decision 2.9 — seconds is i64
+    probe!("_job_retry_after", "(param i64)", "");
 
     // _job_fail(reason_ptr, reason_len) -> void
     probe!("_job_fail", "(param i32 i32)", "");
@@ -119,8 +121,9 @@ fn job_bridge_functions_are_all_registered() {
     probe!("queue.result", "(param i32 i32)", "(result i32)");
     probe!("job.id", "", "(result i32)");
     probe!("job.args", "", "(result i32)");
-    probe!("job.attempt", "", "(result i32)");
-    probe!("job.retry_after", "(param i32)", "");
+    // Updated: convergence decision 2.9 — attempt and seconds are i64
+    probe!("job.attempt", "", "(result i64)");
+    probe!("job.retry_after", "(param i64)", "");
     probe!("job.fail", "(param i32 i32)", "");
     probe!("job.succeed", "(param i32 i32)", "");
     probe!("schedule.cancel", "(param i32 i32)", "(result i32)");
@@ -140,7 +143,7 @@ fn job_bridge_functions_are_all_registered() {
     probe!("job.result", "(param i32 i32)", "(result i32)");
     probe!("job.current_id", "", "(result i32)");
     probe!("job.current_args", "", "(result i32)");
-    probe!("job.current_attempt", "", "(result i32)");
+    probe!("job.current_attempt", "", "(result i64)");
 
     assert!(
         missing.is_empty(),

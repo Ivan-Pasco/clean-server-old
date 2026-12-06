@@ -340,7 +340,7 @@ pub struct RequestContext {
 /// Authentication context
 #[derive(Debug, Clone)]
 pub struct AuthContext {
-    pub user_id: i32,
+    pub user_id: i64,
     pub role: String,
     pub session_id: Option<String>,
 }
@@ -660,7 +660,7 @@ impl WasmState {
     }
 
     /// Set auth context from session
-    pub fn set_auth_from_session(&mut self, user_id: i32, role: String, session_id: String) {
+    pub fn set_auth_from_session(&mut self, user_id: i64, role: String, session_id: String) {
         self.auth_context = Some(AuthContext {
             user_id,
             role,

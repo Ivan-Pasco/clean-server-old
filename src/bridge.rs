@@ -295,7 +295,7 @@ fn register_http_server_functions(linker: &mut Linker<WasmState>) -> RuntimeResu
                                                          from_len: i32,
                                                          to_ptr: i32,
                                                          to_len: i32,
-                                                         status: i32|
+                                                         status: i64|
      -> i32 {
         let method_str = read_raw_string(&mut caller, method_ptr, method_len)
             .unwrap_or_else(|| "GET".to_string());
@@ -303,7 +303,15 @@ fn register_http_server_functions(linker: &mut Linker<WasmState>) -> RuntimeResu
             read_raw_string(&mut caller, from_ptr, from_len).unwrap_or_else(|| "/".to_string());
         let to_path =
             read_raw_string(&mut caller, to_ptr, to_len).unwrap_or_else(|| "/".to_string());
-        let status_code = status as u16;
+        // A status outside the HTTP range is rejected, never wrapped onto
+        // a small code.
+        let status_code = match u16::try_from(status) {
+            Ok(code) if (100..=599).contains(&code) => code,
+            _ => {
+                error!("_http_redirect_route: status {} out of range", status);
+                return -1;
+            }
+        };
 
         debug!(
             "_http_redirect_route: {} {} -> {} ({})",
@@ -501,7 +509,7 @@ fn register_server_config_functions(linker: &mut Linker<WasmState>) -> RuntimeRe
     >,
                                                     host_ptr: i32,
                                                     host_len: i32,
-                                                    port: i32|
+                                                    port: i64|
      -> i32 {
         let host = match read_raw_string(&mut caller, host_ptr, host_len) {
             Some(s) => s,
@@ -510,21 +518,24 @@ fn register_server_config_functions(linker: &mut Linker<WasmState>) -> RuntimeRe
                 return -1;
             }
         };
-        if !(1..=65535).contains(&port) {
-            error!("_http_listen_on: port {} out of range", port);
-            return -1;
-        }
+        let port = match u16::try_from(port) {
+            Ok(p) if p >= 1 => p,
+            _ => {
+                error!("_http_listen_on: port {} out of range", port);
+                return -1;
+            }
+        };
         let state = caller.data();
         {
             let mut cfg = state.runtime_config.write();
             if !host.trim().is_empty() {
                 cfg.listen_host = Some(host.clone());
             }
-            cfg.listen_port = Some(port as u16);
+            cfg.listen_port = Some(port);
         }
         // Keep the legacy per-instance field in sync for any caller that
         // still reads it.
-        caller.data_mut().port = port as u16;
+        caller.data_mut().port = port;
         info!("_http_listen_on: configured to listen on {}:{}", host, port);
         0
     });
@@ -542,7 +553,7 @@ fn register_server_config_functions(linker: &mut Linker<WasmState>) -> RuntimeRe
                                                     methods_len: i32,
                                                     headers_ptr: i32,
                                                     headers_len: i32,
-                                                    max_age_secs: i32,
+                                                    max_age_secs: i64,
                                                     allow_credentials: i32|
      -> i32 {
         let origins = read_raw_string(&mut caller, origins_ptr, origins_len).unwrap_or_default();
@@ -556,7 +567,8 @@ fn register_server_config_functions(linker: &mut Linker<WasmState>) -> RuntimeRe
             allowed_origins: split_csv(&origins),
             allowed_methods: split_csv(&methods),
             allowed_headers: split_csv(&headers),
-            max_age_secs: max_age_secs as u32,
+            // Beyond u32::MAX seconds (136 years) the cap is the same answer.
+            max_age_secs: u32::try_from(max_age_secs).unwrap_or(u32::MAX),
             allow_credentials: allow_credentials != 0,
         };
         info!(
@@ -578,8 +590,8 @@ fn register_server_config_functions(linker: &mut Linker<WasmState>) -> RuntimeRe
         '_,
         WasmState,
     >,
-                                                          per_window: i32,
-                                                          window_secs: i32,
+                                                          per_window: i64,
+                                                          window_secs: i64,
                                                           strategy_ptr: i32,
                                                           strategy_len: i32|
      -> i32 {
@@ -594,8 +606,9 @@ fn register_server_config_functions(linker: &mut Linker<WasmState>) -> RuntimeRe
             .unwrap_or_else(|| "ip".to_string());
         let strategy = RateLimitStrategy::parse(&strategy_str);
         let cfg = RateLimitConfig {
-            per_window: per_window as u32,
-            window_secs: window_secs as u32,
+            // Values beyond u32::MAX saturate: the limit is then unreachable.
+            per_window: u32::try_from(per_window).unwrap_or(u32::MAX),
+            window_secs: u32::try_from(window_secs).unwrap_or(u32::MAX),
             strategy,
         };
         info!(
@@ -839,7 +852,7 @@ fn register_request_context_functions(linker: &mut Linker<WasmState>) -> Runtime
         .func_wrap(
             "env",
             "_req_param_int",
-            |mut caller: Caller<'_, WasmState>, name_ptr: i32, name_len: i32| -> i32 {
+            |mut caller: Caller<'_, WasmState>, name_ptr: i32, name_len: i32| -> i64 {
                 let param_name = match read_raw_string(&mut caller, name_ptr, name_len) {
                     Some(s) => s,
                     None => return 0,
@@ -851,7 +864,7 @@ fn register_request_context_functions(linker: &mut Linker<WasmState>) -> Runtime
                         .request_context
                         .as_ref()
                         .and_then(|ctx| ctx.params.get(&param_name))
-                        .and_then(|v| v.parse::<i32>().ok())
+                        .and_then(|v| v.parse::<i64>().ok())
                         .unwrap_or(0)
                 };
 
@@ -1827,7 +1840,7 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
                     }
                 };
 
-                let user_id = parsed.get("user_id").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let user_id = parsed.get("user_id").and_then(|v| v.as_i64()).unwrap_or(0);
                 let role = parsed
                     .get("role")
                     .and_then(|v| v.as_str())
@@ -1912,7 +1925,7 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
         .func_wrap(
             "env",
             "_auth_user_id",
-            |caller: Caller<'_, WasmState>| -> i32 {
+            |caller: Caller<'_, WasmState>| -> i64 {
                 let state = caller.data();
                 state.auth_context.as_ref().map(|a| a.user_id).unwrap_or(0)
             },
@@ -2021,7 +2034,7 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
         match &caller.data().auth_context {
             Some(a) if a.role == "admin" => 1,
             Some(a) => {
-                let parsed = arg.trim().parse::<i32>().ok();
+                let parsed = arg.trim().parse::<i64>().ok();
                 match parsed {
                     Some(id) if id == a.user_id => 1,
                     // Allow string match too (in case the resource id is a string).
@@ -2077,7 +2090,7 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
         let user_id_str = read_raw_string(&mut caller, up, ul).unwrap_or_default();
         let role = read_raw_string(&mut caller, rp, rl).unwrap_or_else(|| "user".to_string());
         let claims = read_raw_string(&mut caller, cp, cl).unwrap_or_else(|| "{}".to_string());
-        let user_id: i32 = user_id_str.trim().parse().unwrap_or(0);
+        let user_id: i64 = user_id_str.trim().parse().unwrap_or(0);
 
         let session_store = caller.data().session_store.clone();
         let session = {
@@ -2112,7 +2125,7 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
         let user_id_str = read_raw_string(&mut caller, up, ul).unwrap_or_default();
         let role = read_raw_string(&mut caller, rp, rl).unwrap_or_else(|| "user".to_string());
         let claims = read_raw_string(&mut caller, cp, cl).unwrap_or_else(|| "{}".to_string());
-        let user_id: i32 = user_id_str.trim().parse().unwrap_or(0);
+        let user_id: i64 = user_id_str.trim().parse().unwrap_or(0);
         let ttl = if ttl > 0 { ttl as u64 } else { 0 };
 
         let session_store = caller.data().session_store.clone();
@@ -2343,16 +2356,6 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
         if user_id <= 0 || ttl_seconds <= 0 {
             return write_string_to_caller(&mut caller, "");
         }
-        let user_id_i32 = if user_id > i32::MAX as i64 {
-            warn!(
-                "_auth_create_reset_token: user_id {} exceeds i32 range",
-                user_id
-            );
-            return write_string_to_caller(&mut caller, "");
-        } else {
-            user_id as i32
-        };
-
         // 32 bytes of entropy from two v4 UUIDs (v4 uses OS RNG). Hex-encoded
         // to a 64-char opaque token that is safe to embed in a URL.
         let a = uuid::Uuid::new_v4();
@@ -2369,7 +2372,7 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
         let session_store = caller.data().session_store.clone();
         let inserted = {
             let mut store = session_store.write().expect("session store lock poisoned");
-            store.store_reset_token(&token_hash, user_id_i32, ttl)
+            store.store_reset_token(&token_hash, user_id, ttl)
         };
         if !inserted {
             // Cryptographic collision is impossible in practice; only happens
@@ -2377,7 +2380,7 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
             // this same nanosecond. Refuse rather than issue a duplicate.
             warn!(
                 "_auth_create_reset_token: hash collision for user {}",
-                user_id_i32
+                user_id
             );
             return write_string_to_caller(&mut caller, "");
         }
@@ -2417,10 +2420,7 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
             let mut store = session_store.write().expect("session store lock poisoned");
             store.consume_reset_token(&token_hash)
         };
-        match user_id {
-            Some(id) => id as i64,
-            None => 0,
-        }
+        user_id.unwrap_or(0)
     });
 
     // _jwt_refresh_and_rotate(token, secret, algorithm, new_ttl_seconds) -> ptr
@@ -2828,7 +2828,7 @@ fn register_response_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<
         .func_wrap(
             "env",
             "_http_set_cache",
-            |mut caller: Caller<'_, WasmState>, max_age: i32| -> i32 {
+            |mut caller: Caller<'_, WasmState>, max_age: i64| -> i32 {
                 let cache_value = if max_age > 0 {
                     format!("public, max-age={}", max_age)
                 } else {
@@ -4699,10 +4699,17 @@ fn register_mcp_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
         '_,
         WasmState,
     >,
-                                                    port: i32,
+                                                    port: i64,
                                                     host_ptr: i32,
                                                     host_len: i32|
      -> i32 {
+        let port = match u16::try_from(port) {
+            Ok(p) if p >= 1 => p,
+            _ => {
+                error!("_mcp_http_serve: port {} out of range", port);
+                return 0;
+            }
+        };
         let host = read_raw_string(&mut caller, host_ptr, host_len)
             .unwrap_or_else(|| "0.0.0.0".to_string());
         let mcp = caller.data().mcp.clone();
@@ -5307,7 +5314,7 @@ fn register_sse_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
 
     // _sse_retry — write `retry: {ms}\n\n`
     register_bridge_fn!(linker, "_sse_retry", |caller: Caller<'_, WasmState>,
-                                               ms: i32|
+                                               ms: i64|
      -> i32 {
         let frame = format!("retry: {}\n\n", ms);
         let tx = caller.data().sse_sender.clone();
@@ -5958,8 +5965,8 @@ fn register_jobs_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()> 
     // -----------------------------------------------------------------------
     // _job_register — register a job handler with retry policy (no dot alias)
     // Signature: (name_ptr, name_len, handler_ptr, handler_len,
-    //             maxAttempts: i32, backoff_ptr, backoff_len,
-    //             delaySeconds: i32, timeoutSeconds: i32, queue_ptr, queue_len) -> void
+    //             maxAttempts: i64, backoff_ptr, backoff_len,
+    //             delaySeconds: i64, timeoutSeconds: i64, queue_ptr, queue_len) -> void
     // Durations arrive in seconds and are stored in milliseconds.
     // -----------------------------------------------------------------------
     linker
@@ -5971,11 +5978,11 @@ fn register_jobs_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()> 
              name_len: i32,
              handler_ptr: i32,
              handler_len: i32,
-             max_attempts: i32,
+             max_attempts: i64,
              backoff_ptr: i32,
              backoff_len: i32,
-             delay: i32,
-             timeout: i32,
+             delay: i64,
+             timeout: i64,
              queue_ptr: i32,
              queue_len: i32| {
                 let name = match read_raw_string(&mut caller, name_ptr, name_len) {
@@ -6005,10 +6012,10 @@ fn register_jobs_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()> 
                         &jobs_state,
                         name,
                         handler,
-                        max_attempts.max(1) as u32,
+                        u32::try_from(max_attempts.max(1)).unwrap_or(u32::MAX),
                         backoff,
-                        jobs::seconds_to_ms(f64::from(delay)),
-                        jobs::seconds_to_ms(f64::from(timeout)),
+                        jobs::seconds_to_ms(delay as f64),
+                        jobs::seconds_to_ms(timeout as f64),
                         queue,
                     ))
                 });
@@ -6202,25 +6209,26 @@ fn register_jobs_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()> 
 
     // -----------------------------------------------------------------------
     // _job_current_attempt — get the 1-based attempt number of the current job
-    // Signature: () -> i32
+    // Signature: () -> i64
     // -----------------------------------------------------------------------
     register_bridge_fn!(linker, "_job_current_attempt", |_caller: Caller<
         '_,
         WasmState,
     >|
-     -> i32 {
-        jobs::current_job_attempt()
+     -> i64 {
+        i64::from(jobs::current_job_attempt())
     });
 
     // -----------------------------------------------------------------------
     // _job_retry_after — request retry after a custom delay (overrides backoff)
-    // Signature: (delaySeconds: i32) -> void
+    // Signature: (delaySeconds: i64) -> void
     // -----------------------------------------------------------------------
     register_bridge_fn!(
         linker,
         "_job_retry_after",
-        |_caller: Caller<'_, WasmState>, delay_seconds: i32| {
-            jobs::request_retry_after_ms(jobs::seconds_to_ms(f64::from(delay_seconds)) as i64);
+        |_caller: Caller<'_, WasmState>, delay_seconds: i64| {
+            let ms = jobs::seconds_to_ms(delay_seconds as f64);
+            jobs::request_retry_after_ms(i64::try_from(ms).unwrap_or(i64::MAX));
         }
     );
 

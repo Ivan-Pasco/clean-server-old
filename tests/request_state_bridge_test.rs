@@ -32,7 +32,8 @@ const DRIVER_WAT: &str = r#"
   (import "env" "_i18n_t" (func $t (param i32 i32 i32 i32) (result i32)))
   (import "env" "_session_store" (func $session_store (param i32 i32 i32 i32 i32) (result i32)))
   (import "env" "_session_get" (func $session_get (result i32)))
-  (import "env" "_mcp_http_serve" (func $mcp_serve (param i32 i32 i32) (result i32)))
+  ;; Updated: convergence decision 2.9 — the port is an integer (i64)
+  (import "env" "_mcp_http_serve" (func $mcp_serve (param i64 i32 i32) (result i32)))
   (import "env" "_mcp_http_require_key" (func $mcp_key (param i32 i32) (result i32)))
   (import "env" "_mcp_http_accept" (func $mcp_accept (result i32)))
   (import "env" "_mcp_http_header" (func $mcp_header (param i32 i32) (result i32)))
@@ -61,7 +62,7 @@ const DRIVER_WAT: &str = r#"
   (func (export "session_store") (param i32 i32 i32) (result i32)
     (call $session_store (local.get 0) (local.get 1) (local.get 2) (i32.const 0) (i32.const 0)))
   (func (export "session_get") (result i32) (call $session_get))
-  (func (export "mcp_serve") (param i32 i32 i32) (result i32)
+  (func (export "mcp_serve") (param i64 i32 i32) (result i32)
     (call $mcp_serve (local.get 0) (local.get 1) (local.get 2)))
   (func (export "mcp_key") (param i32 i32) (result i32) (call $mcp_key (local.get 0) (local.get 1)))
   (func (export "mcp_accept") (result i32) (call $mcp_accept))
@@ -401,11 +402,11 @@ async fn mcp_http_serves_root_exposes_headers_and_enforces_api_key() {
     let (_, host_raw, host_len) = driver.put("127.0.0.1");
     let serve = driver
         .instance
-        .get_typed_func::<(i32, i32, i32), i32>(&mut driver.store, "mcp_serve")
+        .get_typed_func::<(i64, i32, i32), i32>(&mut driver.store, "mcp_serve")
         .unwrap();
     assert_eq!(
         serve
-            .call(&mut driver.store, (port as i32, host_raw, host_len))
+            .call(&mut driver.store, (i64::from(port), host_raw, host_len))
             .unwrap(),
         1
     );

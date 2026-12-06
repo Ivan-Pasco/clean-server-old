@@ -20,8 +20,8 @@ use uuid::Uuid;
 pub struct SessionData {
     /// Session ID
     pub session_id: String,
-    /// User ID (the auth bridges pass it as a raw `i32`)
-    pub user_id: i32,
+    /// User ID: a Clean `integer` (64-bit, decision 2.9)
+    pub user_id: i64,
     /// User role
     pub role: String,
     /// Additional claims (JSON string)
@@ -32,7 +32,7 @@ pub struct SessionData {
 }
 
 impl SessionData {
-    pub fn new(user_id: i32, role: String, claims: String) -> Self {
+    pub fn new(user_id: i64, role: String, claims: String) -> Self {
         Self {
             session_id: Uuid::new_v4().to_string(),
             user_id,
@@ -139,7 +139,7 @@ impl SessionConfig {
 /// The identity a session carries: who the user is and which role they hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionIdentity {
-    pub user_id: i32,
+    pub user_id: i64,
     pub role: String,
 }
 
@@ -183,10 +183,7 @@ pub fn identity_from_session_json(data: &str) -> Option<SessionIdentity> {
         .and_then(|r| r.as_str())
         .unwrap_or("")
         .to_string();
-    Some(SessionIdentity {
-        user_id: i32::try_from(user_id).ok()?,
-        role,
-    })
+    Some(SessionIdentity { user_id, role })
 }
 
 /// Extract the identity from a verified JWT payload: the user id is `sub`
@@ -210,10 +207,7 @@ pub fn identity_from_jwt_claims(claims_json: &str) -> Option<SessionIdentity> {
         .and_then(|r| r.as_str())
         .unwrap_or("")
         .to_string();
-    Some(SessionIdentity {
-        user_id: i32::try_from(user_id).ok()?,
-        role,
-    })
+    Some(SessionIdentity { user_id, role })
 }
 
 /// Read an integer that may be encoded as a JSON number or numeric string.
@@ -241,7 +235,7 @@ pub struct SessionStore {
     /// token so a store dump does not leak usable tokens. Value is
     /// `(user_id, expires_at)`. Consumed atomically via `consume_reset_token()`
     /// under the SessionStore write lock.
-    password_resets: HashMap<String, (i32, Instant)>,
+    password_resets: HashMap<String, (i64, Instant)>,
     /// Configuration
     config: SessionConfig,
     /// Whether the application protects session-authenticated
@@ -265,7 +259,7 @@ impl SessionStore {
 
     /// Create a new session. With CSRF protection on, the session gets its
     /// CSRF token at once (AUTH-S006), so its first form already carries one.
-    pub fn create(&mut self, user_id: i32, role: &str, claims: &str) -> SessionData {
+    pub fn create(&mut self, user_id: i64, role: &str, claims: &str) -> SessionData {
         let session = SessionData::new(user_id, role.to_string(), claims.to_string());
         let session_id = session.session_id.clone();
 
@@ -531,7 +525,7 @@ impl SessionStore {
     /// hash was already present (collision on cryptographic random is
     /// effectively impossible; this only happens if the caller supplies a
     /// pre-existing hash).
-    pub fn store_reset_token(&mut self, token_hash: &str, user_id: i32, ttl: Duration) -> bool {
+    pub fn store_reset_token(&mut self, token_hash: &str, user_id: i64, ttl: Duration) -> bool {
         let now = Instant::now();
         // Opportunistic cleanup keeps this map from growing unbounded when
         // users churn reset requests without following through.
@@ -553,7 +547,7 @@ impl SessionStore {
     /// Atomicity comes from the fact that both the check and the remove
     /// happen while the caller holds the `SessionStore` write lock — a second
     /// caller attempting the same hash will observe the row already gone.
-    pub fn consume_reset_token(&mut self, token_hash: &str) -> Option<i32> {
+    pub fn consume_reset_token(&mut self, token_hash: &str) -> Option<i64> {
         let now = Instant::now();
         match self.password_resets.remove(token_hash) {
             Some((user_id, expires_at)) if expires_at > now => Some(user_id),
@@ -853,6 +847,16 @@ mod tests {
             Some(42)
         );
         assert_eq!(identity_from_jwt_claims(r#"{"role":"user"}"#), None);
+        // A user id past 2^31 is kept whole (decision 2.9), from a JWT and
+        // from a session blob.
+        assert_eq!(
+            identity_from_jwt_claims(r#"{"sub":8589934599}"#).map(|i| i.user_id),
+            Some(8_589_934_599)
+        );
+        assert_eq!(
+            identity_from_session_json(r#"{"userId":"8589934599"}"#).map(|i| i.user_id),
+            Some(8_589_934_599)
+        );
         // frame.auth jwt.sign payload: application claims nested under `claims`.
         assert_eq!(
             identity_from_jwt_claims(

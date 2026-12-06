@@ -12,8 +12,9 @@ use wasmtime::{Engine, Module, Store, TypedFunc};
 
 const WAT: &str = r#"
 (module
+  ;; Updated: convergence decision 2.9 — maxAttempts, delay, timeout are i64
   (import "env" "_job_register"
-    (func $register (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+    (func $register (param i32 i32 i32 i32 i64 i32 i32 i64 i64 i32 i32)))
   (import "env" "_job_enqueue" (func $enqueue (param i32 i32 i32 i32) (result i32)))
   (import "env" "_job_cancel" (func $cancel (param i32 i32) (result i32)))
   (import "env" "_job_status" (func $status (param i32 i32) (result i32)))
@@ -32,7 +33,7 @@ const WAT: &str = r#"
   ;; Register `mail` and enqueue one run; returns the LP job id.
   (func (export "setup") (result i32)
     (call $register (i32.const 100) (i32.const 4) (i32.const 500) (i32.const 12)
-      (i32.const 1) (i32.const 300) (i32.const 5) (i32.const 0) (i32.const 0)
+      (i64.const 1) (i32.const 300) (i32.const 5) (i64.const 0) (i64.const 0)
       (i32.const 400) (i32.const 7))
     (call $enqueue (i32.const 100) (i32.const 4) (i32.const 200) (i32.const 2)))
   (func (export "cancel") (param i32 i32) (result i32)

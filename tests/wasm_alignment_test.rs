@@ -409,7 +409,8 @@ const FULL_CONTRACT_WAT: &str = r#"
   (import "env" "_req_form"       (func (result i32)))
   (import "env" "_req_ip"         (func (result i32)))
   (import "env" "_req_body_field" (func (param i32 i32) (result i32)))
-  (import "env" "_req_param_int"  (func (param i32 i32) (result i32)))
+  ;; Updated: convergence decision 2.9 — user-facing integers are i64
+  (import "env" "_req_param_int"  (func (param i32 i32) (result i64)))
 
   ;; -----------------------------------------------------------------------
   ;; Layer 3 — Response (module "env")
@@ -438,8 +439,8 @@ const FULL_CONTRACT_WAT: &str = r#"
   ;; _res_json: (json_ptr, json_len)
   (import "env" "_res_json"       (func (param i32 i32)))
 
-  ;; _http_set_cache: (max_age: i32) -> i32
-  (import "env" "_http_set_cache" (func (param i32) (result i32)))
+  ;; _http_set_cache: (max_age: i64) -> i32 (Updated: convergence decision 2.9)
+  (import "env" "_http_set_cache" (func (param i64) (result i32)))
 
   ;; _http_no_cache: () -> i32
   (import "env" "_http_no_cache"  (func (result i32)))
@@ -465,7 +466,7 @@ const FULL_CONTRACT_WAT: &str = r#"
   (import "env" "_auth_has_any_role"  (func (param i32 i32) (result i32)))
   (import "env" "_auth_set_session"   (func (param i32 i32) (result i32)))
   (import "env" "_auth_clear_session" (func (result i32)))
-  (import "env" "_auth_user_id"       (func (result i32)))
+  (import "env" "_auth_user_id"       (func (result i64)))
   (import "env" "_auth_user_role"     (func (result i32)))
 
   ;; -----------------------------------------------------------------------
