@@ -56,7 +56,7 @@ pub fn register_ui_stubs(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
                                                  _l1: i32,
                                                  _p2: i32,
                                                  _l2: i32|
-     -> i32 { 0 });
+     -> i64 { 0 });
 
     // ── State Management ──────────────────────────────────────────────────────
     register_bridge_fn!(linker, "_ui_set_state", |_caller: Caller<'_, WasmState>,
@@ -64,7 +64,7 @@ pub fn register_ui_stubs(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
                                                   _l0: i32,
                                                   _p1: i32,
                                                   _l1: i32|
-     -> i32 { 0 });
+     -> i64 { 0 });
     register_bridge_fn!(linker, "_ui_get_state", |mut caller: Caller<
         '_,
         WasmState,
@@ -84,7 +84,7 @@ pub fn register_ui_stubs(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
                                                        _l0: i32,
                                                        _p1: i32,
                                                        _l1: i32|
-     -> i32 { 0 });
+     -> i64 { 0 });
     register_bridge_fn!(linker, "_ui_update_attr", |_caller: Caller<
         '_,
         WasmState,
@@ -95,14 +95,14 @@ pub fn register_ui_stubs(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
                                                     _l1: i32,
                                                     _p2: i32,
                                                     _l2: i32|
-     -> i32 { 0 });
+     -> i64 { 0 });
     register_bridge_fn!(linker, "_ui_update_element_self", |_caller: Caller<
         '_,
         WasmState,
     >,
                                                             _p0: i32,
                                                             _l0: i32|
-     -> i32 { 0 });
+     -> i64 { 0 });
 
     // ── Form Binding & Validation ─────────────────────────────────────────────
     register_bridge_fn!(linker, "_ui_bind_input", |_caller: Caller<
@@ -113,7 +113,7 @@ pub fn register_ui_stubs(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
                                                    _l0: i32,
                                                    _p1: i32,
                                                    _l1: i32|
-     -> i32 { 0 });
+     -> i64 { 0 });
     register_bridge_fn!(linker, "_ui_validate", |mut caller: Caller<
         '_,
         WasmState,
@@ -155,20 +155,20 @@ pub fn register_ui_stubs(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
     register_bridge_fn!(linker, "_ui_checked", |_caller: Caller<'_, WasmState>,
                                                 _p0: i32,
                                                 _l0: i32|
-     -> i32 { 0 });
+     -> i64 { 0 });
     register_bridge_fn!(linker, "_ui_set_input", |_caller: Caller<'_, WasmState>,
                                                   _p0: i32,
                                                   _l0: i32,
                                                   _p1: i32,
                                                   _l1: i32|
-     -> i32 { 0 });
+     -> i64 { 0 });
     register_bridge_fn!(linker, "_ui_form_submit", |_caller: Caller<
         '_,
         WasmState,
     >,
                                                     _p0: i32,
                                                     _l0: i32|
-     -> i32 { 0 });
+     -> i64 { 0 });
     register_bridge_fn!(linker, "_ui_insert_at_cursor", |_caller: Caller<
         '_,
         WasmState,
@@ -179,7 +179,7 @@ pub fn register_ui_stubs(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
                                                          _l1: i32,
                                                          _p2: i32,
                                                          _l2: i32|
-     -> i32 { 0 });
+     -> i64 { 0 });
     register_bridge_fn!(linker, "_ui_text_diff", |_caller: Caller<'_, WasmState>,
                                                   _p0: i32,
                                                   _l0: i32,
@@ -187,7 +187,7 @@ pub fn register_ui_stubs(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
                                                   _l1: i32,
                                                   _p2: i32,
                                                   _l2: i32|
-     -> i32 { 0 });
+     -> i64 { 0 });
     register_bridge_fn!(linker, "_ui_get_selection", |mut caller: Caller<
         '_,
         WasmState,
@@ -243,13 +243,13 @@ pub fn register_ui_stubs(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
                                                      _l0: i32,
                                                      _p1: i32,
                                                      _l1: i32|
-     -> i32 { 0 });
+     -> i64 { 0 });
     register_bridge_fn!(linker, "_ui_add_class", |_caller: Caller<'_, WasmState>,
                                                   _p0: i32,
                                                   _l0: i32,
                                                   _p1: i32,
                                                   _l1: i32|
-     -> i32 { 0 });
+     -> i64 { 0 });
     register_bridge_fn!(linker, "_ui_remove_class", |_caller: Caller<
         '_,
         WasmState,
@@ -258,7 +258,7 @@ pub fn register_ui_stubs(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
                                                      _l0: i32,
                                                      _p1: i32,
                                                      _l1: i32|
-     -> i32 { 0 });
+     -> i64 { 0 });
     register_bridge_fn!(linker, "_ui_set_style", |_caller: Caller<'_, WasmState>,
                                                   _p0: i32,
                                                   _l0: i32,
@@ -266,7 +266,7 @@ pub fn register_ui_stubs(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
                                                   _l1: i32,
                                                   _p2: i32,
                                                   _l2: i32|
-     -> i32 { 0 });
+     -> i64 { 0 });
     register_bridge_fn!(linker, "_ui_query_set_style", |_caller: Caller<
         '_,
         WasmState,
@@ -277,7 +277,7 @@ pub fn register_ui_stubs(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
                                                         _l1: i32,
                                                         _p2: i32,
                                                         _l2: i32|
-     -> i32 { 0 });
+     -> i64 { 0 });
     register_bridge_fn!(linker, "_ui_query_set_attr", |_caller: Caller<
         '_,
         WasmState,
@@ -288,7 +288,7 @@ pub fn register_ui_stubs(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
                                                        _l1: i32,
                                                        _p2: i32,
                                                        _l2: i32|
-     -> i32 { 0 });
+     -> i64 { 0 });
     register_bridge_fn!(linker, "_ui_query_add_class", |_caller: Caller<
         '_,
         WasmState,
@@ -297,7 +297,7 @@ pub fn register_ui_stubs(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
                                                         _l0: i32,
                                                         _p1: i32,
                                                         _l1: i32|
-     -> i32 { 0 });
+     -> i64 { 0 });
     register_bridge_fn!(linker, "_ui_query_remove_class", |_caller: Caller<
         '_,
         WasmState,
@@ -306,7 +306,7 @@ pub fn register_ui_stubs(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
                                                            _l0: i32,
                                                            _p1: i32,
                                                            _l1: i32|
-     -> i32 { 0 });
+     -> i64 { 0 });
     register_bridge_fn!(linker, "_ui_filter_by_attr", |_caller: Caller<
         '_,
         WasmState,
@@ -317,7 +317,7 @@ pub fn register_ui_stubs(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
                                                        _l1: i32,
                                                        _p2: i32,
                                                        _l2: i32|
-     -> i32 { 0 });
+     -> i64 { 0 });
     register_bridge_fn!(linker, "_ui_filter_by_text", |_caller: Caller<
         '_,
         WasmState,
@@ -330,7 +330,7 @@ pub fn register_ui_stubs(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
                                                        _l2: i32,
                                                        _p3: i32,
                                                        _l3: i32|
-     -> i32 { 0 });
+     -> i64 { 0 });
 
     // ── CSS Variables ─────────────────────────────────────────────────────────
     register_bridge_fn!(
@@ -412,7 +412,7 @@ pub fn register_ui_stubs(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
     >,
                                                         _p0: i32,
                                                         _l0: i32|
-     -> i32 { 0 });
+     -> i64 { 0 });
 
     // ── URL / Location ────────────────────────────────────────────────────────
     register_bridge_fn!(linker, "_ui_location_href", |_caller: Caller<
@@ -421,7 +421,7 @@ pub fn register_ui_stubs(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
     >,
                                                       _p0: i32,
                                                       _l0: i32|
-     -> i32 { 0 });
+     -> i64 { 0 });
     register_bridge_fn!(linker, "_ui_location_query", |mut caller: Caller<
         '_,
         WasmState,
@@ -558,11 +558,11 @@ pub fn register_ui_stubs(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
                                                           _l1: i32,
                                                           _p2: i32,
                                                           _l2: i32|
-     -> i32 { 0 });
+     -> i64 { 0 });
     register_bridge_fn!(
         linker,
         "_ui_shortcut_remove",
-        |_caller: Caller<'_, WasmState>, _a0: i32| {}
+        |_caller: Caller<'_, WasmState>, _a0: i64| {}
     );
     register_bridge_fn!(linker, "_ui_shortcut_clear", |_caller: Caller<
         '_,

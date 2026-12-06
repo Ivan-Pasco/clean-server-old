@@ -215,6 +215,7 @@ fn register_dot_aliases<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeResul
         // Environment and time (env_time module)
         ("_env_get", "env.get"),
         ("_time_now", "time.now"),
+        ("_time_now", "time.unixSeconds"),
         // Env extras (Phase 2)
         ("_env_has", "env.has"),
         ("_env_all", "env.all"),

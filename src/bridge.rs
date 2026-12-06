@@ -5664,9 +5664,7 @@ fn register_email_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()>
 ///
 /// - String parameters use raw `(ptr: i32, len: i32)` pairs — consistent with all
 ///   other Layer 3 bridge functions.
-/// - `clientId` is `i32` (the public WASM surface) even though the internal
-///   type is `i64`, because the spec table says `integer` maps to `i32` in this
-///   context (WebSocket client IDs fit well within i32 range).
+/// - `clientId` is `i64` (registry designator `"i64"`).
 /// - Return strings use the length-prefixed format via `write_string_to_caller`.
 fn register_websocket_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
     use crate::websocket;
@@ -5952,9 +5950,8 @@ fn register_websocket_functions(linker: &mut Linker<WasmState>) -> RuntimeResult
 ///
 /// - String inputs use raw `(ptr: i32, len: i32)` pairs.
 /// - Return strings use the length-prefixed format via `write_string_to_caller`.
-/// - Integer parameters are `i32` (matching Clean Language `integer` which maps
-///   to `i32` in this context — job IDs, attempt counts, and delay values all
-///   fit within i32 range).
+/// - Job IDs, attempt counts and delay values are `i32`: the registry declares
+///   them with the raw `"i32"` designator (not `"integer"`, which is `i64`).
 fn register_jobs_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
     use crate::jobs;
 

@@ -99,7 +99,7 @@ Both tests dynamically parse the TOML registry, expand high-level types to WASM 
 
 - ALL string input parameters use raw `(ptr: i32, len: i32)` pairs
 - Return strings use length-prefixed format: `[4-byte LE length][UTF-8 data]`
-- Integer values use `i64` (not `i32`) for `print_integer`, `int_to_string`, `string_to_int`
+- Every `"integer"` designator is `i64`, on host bridges and plugin bridges alike (since 1.9.133); raw `"i32"` stays `i32`
 
 ### Running the Compliance Tests
 

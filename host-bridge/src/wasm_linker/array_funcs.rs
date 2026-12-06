@@ -12,7 +12,7 @@ use crate::error::BridgeResult;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use tracing::{debug, warn};
-use wasmtime::{Caller, Linker, Ref, Val};
+use wasmtime::{Caller, Linker, Ref, Val, ValType};
 
 // Per-thread store. Handles are scoped to the thread that ran the WASM
 // instance; reset between requests via `reset_array_store`.
@@ -86,7 +86,26 @@ fn call_indirect<S: WasmStateCore>(
     };
 
     let ty = func.ty(&*caller);
-    let params: Vec<Val> = args.iter().copied().map(Val::I32).collect();
+    // A callback written in Clean takes `integer` parameters as i64 (64-bit
+    // integer ABI); widen each argument to the parameter type it declares.
+    let params: Vec<Val> = ty
+        .params()
+        .zip(args.iter().copied())
+        .map(|(t, a)| match t {
+            ValType::I64 => Val::I64(i64::from(a)),
+            ValType::F64 => Val::F64(f64::from(a).to_bits()),
+            _ => Val::I32(a),
+        })
+        .collect();
+    if params.len() != args.len() {
+        warn!(
+            "array callback {}: expects {} arguments, got {}",
+            callback_idx,
+            ty.params().len(),
+            args.len()
+        );
+        return 0;
+    }
     let n_results = ty.results().len();
     let mut results: Vec<Val> = (0..n_results).map(|_| Val::I32(0)).collect();
 
@@ -98,7 +117,13 @@ fn call_indirect<S: WasmStateCore>(
     // Expect a single i32 result; coerce other types to 0 conservatively.
     match results.first() {
         Some(Val::I32(v)) => *v,
-        Some(Val::I64(v)) => *v as i32,
+        Some(Val::I64(v)) => i32::try_from(*v).unwrap_or_else(|_| {
+            warn!(
+                "array callback {} returned {} which does not fit an array element",
+                callback_idx, v
+            );
+            0
+        }),
         Some(Val::F32(v)) => f32::from_bits(*v) as i32,
         Some(Val::F64(v)) => *v as i32,
         _ => 0,

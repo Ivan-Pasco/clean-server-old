@@ -20,7 +20,7 @@ use uuid::Uuid;
 pub struct SessionData {
     /// Session ID
     pub session_id: String,
-    /// User ID (Clean Language integer = i32)
+    /// User ID (the auth bridges pass it as a raw `i32`)
     pub user_id: i32,
     /// User role
     pub role: String,

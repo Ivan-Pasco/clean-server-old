@@ -29,13 +29,8 @@ REGISTRY = (
     / "foundation/spec/platform/function-registry.toml"
 )
 
-# Categories whose functions are plugin bridges (declared in a plugin's
-# [bridge] section: frame.client api/feed/live, frame.ui ui). The compiler
-# emits plugin bridges with the PluginBridge convention, where "integer" is a
-# WASM i32 — the server stubs must use the same width or the module fails to
-# instantiate with "incompatible import type". Every other category is a
-# HostBridge function, where "integer" is an i64.
-PLUGIN_BRIDGE_CATEGORIES = {"api", "feed", "live", "ui"}
+# "integer" is a 64-bit signed value on every bridge, plugin bridges
+# included: it expands to WASM i64 (registry header, TYPE EXPANSION RULES).
 
 MISSING = sorted([
     "_alloc_string",
@@ -59,7 +54,7 @@ MISSING = sorted([
 ])
 
 def integer_width(category):
-    return "i32" if category in PLUGIN_BRIDGE_CATEGORIES else "i64"
+    return "i64"
 
 def expand_param(t, category):
     return {"string": ["i32","i32"], "integer": [integer_width(category)], "number": ["f64"],

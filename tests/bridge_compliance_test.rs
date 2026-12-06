@@ -86,37 +86,13 @@ struct FunctionEntry {
 // Type expansion helpers
 // ---------------------------------------------------------------------------
 
-/// Type-expansion convention selector. See bridge_contract_test.rs for the
-/// full rationale — the short version: the registry uses "integer" for two
-/// different WASM types depending on the function's ownership.
-///
-/// - `HostBridge` — pure Layer 2/3 host functions (math, db, http_client
-///   internals). `integer` → `i64` (native register width).
-/// - `PluginBridge` — plugin-side functions with `hosts` containing
-///   "browser" (frame.ui, frame.canvas). `integer` → `i32` because the
-///   compiler emits `i32` on the plugin-bridge ABI so the browser JS
-///   shim can consume it directly. Server no-op stubs must match that.
-#[derive(Copy, Clone)]
-enum TypeConvention {
-    HostBridge,
-    PluginBridge,
-}
-
-fn convention_for(hosts: &[String]) -> TypeConvention {
-    if hosts.iter().any(|h| h == "browser") {
-        TypeConvention::PluginBridge
-    } else {
-        TypeConvention::HostBridge
-    }
-}
-
-fn expand_param_type(t: &str, conv: TypeConvention) -> Vec<&str> {
+/// `integer` is a 64-bit signed value on every bridge (registry header,
+/// TYPE EXPANSION RULES): it expands to `i64` for host-bridge, server and
+/// browser-hosted (plugin) functions alike.
+fn expand_param_type(t: &str) -> Vec<&str> {
     match t {
         "string" => vec!["i32", "i32"],
-        "integer" => match conv {
-            TypeConvention::HostBridge => vec!["i64"],
-            TypeConvention::PluginBridge => vec!["i32"],
-        },
+        "integer" => vec!["i64"],
         "number" => vec!["f64"],
         "boolean" => vec!["i32"],
         "i32" => vec!["i32"],
@@ -135,7 +111,7 @@ fn expand_param_type(t: &str, conv: TypeConvention) -> Vec<&str> {
     }
 }
 
-fn expand_return_type(t: &str, conv: TypeConvention) -> Option<&str> {
+fn expand_return_type(t: &str) -> Option<&str> {
     match t {
         "void" => None,
         "ptr" => Some("i32"),
@@ -143,10 +119,7 @@ fn expand_return_type(t: &str, conv: TypeConvention) -> Option<&str> {
         "i32" => Some("i32"),
         "i64" => Some("i64"),
         "boolean" => Some("i32"),
-        "integer" => match conv {
-            TypeConvention::HostBridge => Some("i64"),
-            TypeConvention::PluginBridge => Some("i32"),
-        },
+        "integer" => Some("i64"),
         "number" => Some("f64"),
         // "any" is a Clean Language boxed-any pointer (i32 heap address).
         "any" => Some("i32"),
@@ -164,13 +137,12 @@ fn generate_wat_import(
     name: &str,
     params: &[String],
     returns: &str,
-    conv: TypeConvention,
 ) -> String {
     let mut import = format!("  (import \"{}\" \"{}\" (func", module, name);
 
     let wasm_params: Vec<&str> = params
         .iter()
-        .flat_map(|t| expand_param_type(t, conv))
+        .flat_map(|t| expand_param_type(t))
         .collect();
 
     if !wasm_params.is_empty() {
@@ -181,7 +153,7 @@ fn generate_wat_import(
         import.push(')');
     }
 
-    if let Some(ret) = expand_return_type(returns, conv) {
+    if let Some(ret) = expand_return_type(returns) {
         import.push_str(&format!(" (result {})", ret));
     }
 
@@ -291,13 +263,11 @@ fn test_full_bridge_compliance() {
         .iter()
         .filter(|f| f.layer == 2 && f.module == "memory_runtime")
     {
-        let conv = convention_for(&func.hosts);
         wat.push_str(&generate_wat_import(
             &func.module,
             &func.name,
             &func.params,
             &func.returns,
-            conv,
         ));
         import_count += 1;
         layer2_import_total += 1;
@@ -307,7 +277,6 @@ fn test_full_bridge_compliance() {
                 alias,
                 &func.params,
                 &func.returns,
-                conv,
             ));
             import_count += 1;
             layer2_import_total += 1;
@@ -319,13 +288,11 @@ fn test_full_bridge_compliance() {
         .iter()
         .filter(|f| f.layer == 2 && f.module == "env")
     {
-        let conv = convention_for(&func.hosts);
         wat.push_str(&generate_wat_import(
             &func.module,
             &func.name,
             &func.params,
             &func.returns,
-            conv,
         ));
         import_count += 1;
         layer2_import_total += 1;
@@ -335,7 +302,6 @@ fn test_full_bridge_compliance() {
                 alias,
                 &func.params,
                 &func.returns,
-                conv,
             ));
             import_count += 1;
             layer2_import_total += 1;
@@ -344,13 +310,11 @@ fn test_full_bridge_compliance() {
 
     wat.push_str("\n  ;; --- Layer 3: env module (server-specific) ---\n");
     for func in all_funcs.iter().filter(|f| f.layer == 3) {
-        let conv = convention_for(&func.hosts);
         wat.push_str(&generate_wat_import(
             &func.module,
             &func.name,
             &func.params,
             &func.returns,
-            conv,
         ));
         import_count += 1;
         layer3_import_total += 1;
@@ -360,7 +324,6 @@ fn test_full_bridge_compliance() {
                 alias,
                 &func.params,
                 &func.returns,
-                conv,
             ));
             import_count += 1;
             layer3_import_total += 1;
@@ -463,14 +426,13 @@ fn spec_compliance_wat_covers_registry_console_functions() {
             && f.category == "console"
             && (f.hosts.is_empty() || f.hosts.iter().any(|h| h == "server" || h == "all"))
     }) {
-        let conv = convention_for(&func.hosts);
         let want_params: Vec<wasmtime::ValType> = func
             .params
             .iter()
-            .flat_map(|t| expand_param_type(t, conv))
+            .flat_map(|t| expand_param_type(t))
             .map(val_type)
             .collect();
-        let want_result: Vec<wasmtime::ValType> = expand_return_type(&func.returns, conv)
+        let want_result: Vec<wasmtime::ValType> = expand_return_type(&func.returns)
             .map(val_type)
             .into_iter()
             .collect();

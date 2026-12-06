@@ -71,13 +71,13 @@ fn load_browser_ui_entries() -> Vec<FunctionEntry> {
         .collect()
 }
 
-/// Browser-hosted bridges follow the plugin-bridge convention: `integer` is
-/// an `i32` (see `bridge_contract_test.rs::TypeConvention`).
+/// Browser-hosted bridges use the same expansion as every other bridge:
+/// `integer` is an `i64` (64-bit integer bridge ABI).
 fn expand_param_type(t: &str) -> Vec<&'static str> {
     match t {
         "string" => vec!["i32", "i32"],
-        "integer" | "boolean" | "i32" | "ptr" | "any" => vec!["i32"],
-        "i64" => vec!["i64"],
+        "boolean" | "i32" | "ptr" | "any" => vec!["i32"],
+        "integer" | "i64" => vec!["i64"],
         "number" => vec!["f64"],
         other => panic!("Unknown param type in function-registry.toml: '{}'", other),
     }
@@ -86,8 +86,8 @@ fn expand_param_type(t: &str) -> Vec<&'static str> {
 fn expand_return_type(t: &str) -> Option<&'static str> {
     match t {
         "" | "void" => None,
-        "string" | "ptr" | "integer" | "boolean" | "i32" | "any" => Some("i32"),
-        "i64" => Some("i64"),
+        "string" | "ptr" | "boolean" | "i32" | "any" => Some("i32"),
+        "integer" | "i64" => Some("i64"),
         "number" => Some("f64"),
         other => panic!("Unknown return type in function-registry.toml: '{}'", other),
     }

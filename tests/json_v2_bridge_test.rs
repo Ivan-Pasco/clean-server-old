@@ -524,3 +524,105 @@ fn test_json_v2_jsontestsuite_spot_check() {
         );
     }
 }
+
+// ============================================================================
+// 64-bit integers (Clean `integer` is i64). D1: every JSON integer that fits
+// in i64 decodes to tag 1 with the exact value; only integers outside i64
+// become tag 3. Encoding a tag-1 box prints the exact i64.
+// ============================================================================
+
+impl H {
+    fn read_i64(&mut self, off: usize) -> i64 {
+        let v = self.mem_read(off, 8);
+        i64::from_le_bytes(v.try_into().unwrap())
+    }
+
+    /// Decode `json`, assert the root is a tag-1 integer and return it.
+    fn decode_integer(&mut self, json: &str) -> i64 {
+        let ptr = self.decode(json);
+        assert!(ptr > 0, "decode of {} failed", json);
+        assert_eq!(h_tag(self, ptr), 1, "{} must decode as integer (tag 1)", json);
+        self.read_i64(ptr as usize + 4)
+    }
+}
+
+fn h_tag(h: &mut H, ptr: i32) -> i32 {
+    h.read_i32(ptr as usize)
+}
+
+#[test]
+fn test_json_integer_above_2_pow_53_is_exact() {
+    let mut h = H::new();
+    // 2^53 + 1 is not representable as f64; it must stay an exact integer.
+    assert_eq!(h.decode_integer("9007199254740993"), 9_007_199_254_740_993);
+    let ptr = h.decode("9007199254740993");
+    assert_eq!(h.encode(ptr), "9007199254740993");
+}
+
+#[test]
+fn test_json_integer_i64_min_and_max_round_trip() {
+    let mut h = H::new();
+    assert_eq!(h.decode_integer("9223372036854775807"), i64::MAX);
+    assert_eq!(h.decode_integer("-9223372036854775808"), i64::MIN);
+    for src in ["9223372036854775807", "-9223372036854775808"] {
+        let ptr = h.decode(src);
+        assert_eq!(h.encode(ptr), src);
+    }
+    // Encoding a box the module built itself prints the exact value too.
+    let max = h.alloc_boxed_i64(1, i64::MAX);
+    assert_eq!(h.encode(max), "9223372036854775807");
+    let min = h.alloc_boxed_i64(1, i64::MIN);
+    assert_eq!(h.encode(min), "-9223372036854775808");
+}
+
+#[test]
+fn test_json_integer_outside_i64_becomes_number() {
+    let mut h = H::new();
+    // i64::MAX + 1 does not fit an integer: tag 3 (number).
+    let ptr = h.decode("9223372036854775808");
+    assert_eq!(h_tag(&mut h, ptr), 3);
+    let f = f64::from_le_bytes(h.mem_read(ptr as usize + 4, 8).try_into().unwrap());
+    assert_eq!(f, 9_223_372_036_854_775_808.0);
+}
+
+#[test]
+fn test_json_list_of_large_integers_round_trip() {
+    let mut h = H::new();
+    let src = "[9007199254740993,-9007199254740993,1099511627776,9223372036854775807,-9223372036854775808]";
+    let expected: [i64; 5] = [
+        9_007_199_254_740_993,
+        -9_007_199_254_740_993,
+        1 << 40,
+        i64::MAX,
+        i64::MIN,
+    ];
+    let ptr = h.decode(src);
+    assert_eq!(h_tag(&mut h, ptr), 5);
+    let arr_ptr = h.read_i32(ptr as usize + 4);
+    assert_eq!(h.read_i32(arr_ptr as usize), expected.len() as i32);
+    for (i, want) in expected.iter().enumerate() {
+        let elem = h.read_i32(arr_ptr as usize + 4 + i * 4);
+        assert_eq!(h_tag(&mut h, elem), 1, "element {} must be an integer", i);
+        assert_eq!(h.read_i64(elem as usize + 4), *want, "element {}", i);
+    }
+    assert_eq!(h.encode(ptr), src);
+}
+
+#[test]
+fn test_json_nested_object_with_millisecond_timestamp_round_trip() {
+    let mut h = H::new();
+    let src = r#"{"event":{"name":"deploy","at":1733400000000,"ids":[2147483648,4294967296]}}"#;
+    let ptr = h.decode(src);
+    assert_eq!(h_tag(&mut h, ptr), 6);
+    let obj = h.read_i32(ptr as usize + 4);
+    let event = h.read_i32(obj as usize + 8);
+    assert_eq!(h_tag(&mut h, event), 6);
+    let event_obj = h.read_i32(event as usize + 4);
+    assert_eq!(h.read_i32(event_obj as usize), 3);
+    let at_key = h.read_i32(event_obj as usize + 12);
+    let at_val = h.read_i32(event_obj as usize + 16);
+    assert_eq!(h.read_lp_string(at_key), "at");
+    assert_eq!(h_tag(&mut h, at_val), 1);
+    assert_eq!(h.read_i64(at_val as usize + 4), 1_733_400_000_000);
+    assert_eq!(h.encode(ptr), src);
+}

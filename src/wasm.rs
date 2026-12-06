@@ -1327,10 +1327,10 @@ impl WasmInstance {
         }
         store.data_mut().sse_sender = Some(sse_tx);
 
-        if let Ok(handler) = instance.get_typed_func::<(), i32>(&mut store, handler_name) {
-            let _ = handler.call(&mut store, ()).map_err(|e| {
-                RuntimeError::wasm(format!("SSE handler {} failed: {}", handler_name, e))
-            });
+        if let Some(outcome) = call_export_discarding_result(&mut store, &instance, handler_name) {
+            if let Err(e) = outcome {
+                error!("SSE handler {} failed: {}", handler_name, e);
+            }
             // Tasks the handler started can still emit before the stream closes.
             run_async_tasks(&mut store, &instance);
         } else {
@@ -1371,21 +1371,10 @@ impl WasmInstance {
 
         debug!("Calling WebSocket handler: {}", handler_name);
 
-        // WebSocket handlers may export as () -> i32 or () -> ().
-        // Try both signatures; the return value is discarded.
-        if let Ok(handler) = instance.get_typed_func::<(), i32>(&mut store, handler_name) {
-            let _ = handler.call(&mut store, ()).map_err(|e| {
-                crate::error::RuntimeError::wasm(format!(
-                    "WebSocket handler {} failed: {}",
-                    handler_name, e
-                ))
-            })?;
-            run_async_tasks(&mut store, &instance);
-            return Ok(());
-        }
-
-        if let Ok(handler) = instance.get_typed_func::<(), ()>(&mut store, handler_name) {
-            handler.call(&mut store, ()).map_err(|e| {
+        // WebSocket handlers may export as () -> (), () -> i32 (string or
+        // boolean) or () -> i64 (integer); the return value is discarded.
+        if let Some(outcome) = call_export_discarding_result(&mut store, &instance, handler_name) {
+            outcome.map_err(|e| {
                 crate::error::RuntimeError::wasm(format!(
                     "WebSocket handler {} failed: {}",
                     handler_name, e
@@ -1461,16 +1450,10 @@ impl WasmInstance {
             }
         };
 
-        // Job handlers may export as () -> i32 or () -> ().
-        // Try both signatures; the return value is discarded.
-        if let Ok(handler) = instance.get_typed_func::<(), i32>(&mut store, handler_name) {
-            let _ = handler.call(&mut store, ()).map_err(job_error)?;
-            run_async_tasks(&mut store, &instance);
-            return Ok(());
-        }
-
-        if let Ok(handler) = instance.get_typed_func::<(), ()>(&mut store, handler_name) {
-            handler.call(&mut store, ()).map_err(job_error)?;
+        // Job handlers may export as () -> (), () -> i32 (string or boolean)
+        // or () -> i64 (integer); the return value is discarded.
+        if let Some(outcome) = call_export_discarding_result(&mut store, &instance, handler_name) {
+            outcome.map_err(job_error)?;
             run_async_tasks(&mut store, &instance);
             return Ok(());
         }
@@ -1650,6 +1633,29 @@ pub fn create_shared_instance_with_config(
     Ok(Arc::new(instance))
 }
 
+/// Call a no-argument export whose return value the host discards (SSE,
+/// WebSocket and job handlers). The export may return nothing, a pointer
+/// (`i32`), a Clean `integer` (`i64` since the 64-bit integer ABI) or a
+/// `number` (`f64`); the call is made through the export's own type so every
+/// shape works. `None` when the export is absent, is not a function or takes
+/// parameters.
+fn call_export_discarding_result(
+    store: &mut Store<WasmState>,
+    instance: &Instance,
+    name: &str,
+) -> Option<wasmtime::Result<()>> {
+    let func = instance.get_func(&mut *store, name)?;
+    let ty = func.ty(&*store);
+    if ty.params().len() != 0 {
+        return None;
+    }
+    let mut results: Vec<wasmtime::Val> = ty
+        .results()
+        .map(|t| wasmtime::Val::default_for_ty(&t).unwrap_or(wasmtime::Val::I32(0)))
+        .collect();
+    Some(func.call(&mut *store, &[], &mut results))
+}
+
 /// Run the tasks the entry point just called handed over with
 /// `_async_fire_slot`, in order, including the ones those tasks start
 /// (HOST_BRIDGE.md §Async). The queue and the runner are host-bridge's; a
@@ -1768,5 +1774,35 @@ mod tests {
             msg.contains("my_handler") && msg.to_lowercase().contains("unreachable"),
             "expected handler error to name both the handler and the trap kind, got: {msg}"
         );
+    }
+
+    /// Job, WebSocket and SSE handlers are called whatever their return
+    /// type: a handler returning a Clean `integer` exports `() -> i64`.
+    #[test]
+    fn discarding_call_accepts_every_no_argument_export_shape() {
+        let engine = Engine::default();
+        let module = Module::new(
+            &engine,
+            r#"(module
+              (func (export "returns_i64") (result i64) (i64.const 1099511627776))
+              (func (export "returns_i32") (result i32) (i32.const 7))
+              (func (export "returns_f64") (result f64) (f64.const 2.5))
+              (func (export "returns_nothing"))
+              (func (export "traps") (result i64) unreachable)
+              (func (export "takes_arg") (param i64)))"#,
+        )
+        .unwrap();
+        let mut store = Store::new(&engine, WasmState::new(create_shared_router()));
+        let instance = Instance::new(&mut store, &module, &[]).unwrap();
+        for name in ["returns_i64", "returns_i32", "returns_f64", "returns_nothing"] {
+            let outcome = call_export_discarding_result(&mut store, &instance, name);
+            assert!(matches!(outcome, Some(Ok(()))), "{} must be callable", name);
+        }
+        assert!(matches!(
+            call_export_discarding_result(&mut store, &instance, "traps"),
+            Some(Err(_))
+        ));
+        assert!(call_export_discarding_result(&mut store, &instance, "takes_arg").is_none());
+        assert!(call_export_discarding_result(&mut store, &instance, "missing").is_none());
     }
 }

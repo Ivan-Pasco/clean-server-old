@@ -11,35 +11,30 @@ import re
 import sys
 from pathlib import Path
 
-PLUGIN_TOML = Path("/Users/earcandy/Documents/Dev/Clean Language/clean-framework/plugins/frame.canvas/plugin.toml")
+PLUGIN_TOML = (
+    Path(__file__).resolve().parents[1].parent
+    / "clean-framework/plugins/frame.canvas/plugin.toml"
+)
 
-# Type expansion for frame.canvas plugin bridge.
-#
-# The compiler emits Clean Language `Integer` as WASM i32 for plugin bridges
-# (verified by `wasm-tools dump` on canvas test fixtures — every _canvas_*
-# import uses [I32, ...] -> I32 for integer params and returns).
-#
-# This differs from foundation/platform-architecture/function-registry.toml,
-# which documents "integer" -> i64 for Layer 2 portable functions. The drift
-# is tracked under bug SYNC-PLUGIN-DRIFT. For these stubs, we MUST match the
-# compiler's actual WASM output or instantiation will fail with a type mismatch
-# rather than the missing-import error we are trying to resolve.
+# Type expansion for frame.canvas plugin bridge. "integer" is a 64-bit signed
+# value on every bridge (registry header, TYPE EXPANSION RULES), so it is a
+# WASM i64 here too.
 #
 # Mapping for plugin-derived imports:
 #   "string"  param  -> two i32s (ptr, len)
-#   "integer" param  -> one i32  (per compiler, NOT i64)
+#   "integer" param  -> one i64
 #   "number"  param  -> one f64
 #   "boolean" param  -> one i32
 #   "ptr"     param  -> one i32
 #   "string"  return -> i32 (length-prefixed string pointer; needs write_string_to_caller)
 #   "ptr"     return -> i32
-#   "integer" return -> i32  (per compiler, NOT i64)
+#   "integer" return -> i64
 #   "number"  return -> f64
 #   "boolean" return -> i32
 
 PARAM_EXPAND = {
     "string":  ["i32", "i32"],
-    "integer": ["i32"],
+    "integer": ["i64"],
     "number":  ["f64"],
     "boolean": ["i32"],
     "ptr":     ["i32"],
@@ -48,7 +43,7 @@ PARAM_EXPAND = {
 RET_TYPE = {
     "string":  "i32",
     "ptr":     "i32",
-    "integer": "i32",
+    "integer": "i64",
     "number":  "f64",
     "boolean": "i32",
     "":        None,  # void

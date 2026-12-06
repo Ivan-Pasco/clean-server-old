@@ -123,11 +123,11 @@ fn extract_array(line: &str, key: &str) -> Vec<String> {
 }
 
 /// Expand a high-level parameter type to one or more WASM value type tokens
-/// **using the compiler's plugin-bridge convention** (Integer → i32).
+/// (`integer` → i64, the 64-bit integer bridge ABI).
 fn expand_param_type(t: &str) -> Vec<&'static str> {
     match t {
         "string" => vec!["i32", "i32"],
-        "integer" => vec!["i32"],
+        "integer" => vec!["i64"],
         "number" => vec!["f64"],
         "boolean" => vec!["i32"],
         "ptr" => vec!["i32"],
@@ -145,7 +145,7 @@ fn expand_return_type(t: &str) -> Option<&'static str> {
         "" => None,
         "string" => Some("i32"),
         "ptr" => Some("i32"),
-        "integer" => Some("i32"),
+        "integer" => Some("i64"),
         "number" => Some("f64"),
         "boolean" => Some("i32"),
         other => panic!(

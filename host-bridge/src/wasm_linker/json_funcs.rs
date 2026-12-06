@@ -663,26 +663,16 @@ fn write_boxed_any_recursive<S: WasmStateCore>(
             buf[4..8].copy_from_slice(&(if *b { 1i32 } else { 0i32 }).to_le_bytes());
         }
         serde_json::Value::Number(n) => {
-            // D1: integers in JS-safe range (|n| ≤ 2^53) → tag 1; else tag 3.
-            const JS_SAFE: i64 = 1i64 << 53;
+            // D1: every JSON integer that fits in i64 → tag 1 with the exact
+            // value (Clean `integer` is 64-bit). Only integers outside the
+            // i64 range (above i64::MAX) become tag 3 (number).
             if let Some(i) = n.as_i64() {
-                if i.abs() <= JS_SAFE {
-                    buf[0..4].copy_from_slice(&1i32.to_le_bytes());
-                    buf[4..12].copy_from_slice(&i.to_le_bytes());
-                } else {
-                    let f = i as f64;
-                    buf[0..4].copy_from_slice(&3i32.to_le_bytes());
-                    buf[4..12].copy_from_slice(&f.to_le_bytes());
-                }
+                buf[0..4].copy_from_slice(&1i32.to_le_bytes());
+                buf[4..12].copy_from_slice(&i.to_le_bytes());
             } else if let Some(u) = n.as_u64() {
-                if u <= JS_SAFE as u64 {
-                    buf[0..4].copy_from_slice(&1i32.to_le_bytes());
-                    buf[4..12].copy_from_slice(&(u as i64).to_le_bytes());
-                } else {
-                    let f = u as f64;
-                    buf[0..4].copy_from_slice(&3i32.to_le_bytes());
-                    buf[4..12].copy_from_slice(&f.to_le_bytes());
-                }
+                let f = u as f64;
+                buf[0..4].copy_from_slice(&3i32.to_le_bytes());
+                buf[4..12].copy_from_slice(&f.to_le_bytes());
             } else if let Some(f) = n.as_f64() {
                 buf[0..4].copy_from_slice(&3i32.to_le_bytes());
                 buf[4..12].copy_from_slice(&f.to_le_bytes());

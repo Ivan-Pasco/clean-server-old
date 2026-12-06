@@ -61,45 +61,13 @@ struct FunctionEntry {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Type-expansion convention selector.
-///
-/// The registry uses the same word "integer" for two different WASM types
-/// depending on which layer the function belongs to:
-///
-/// - **HostBridge (Layer 2 host functions like `math_sin`, `db_query`)** —
-///   `integer` expands to `i64`. This is the wide native register width used
-///   for portable host bridge signatures.
-/// - **PluginBridge (frame.ui / frame.canvas helpers with `hosts = ["browser", ...]`
-///   or plugin-owned server stubs)** — `integer` expands to `i32`. This
-///   matches the compiler's plugin-bridge convention: plugin-side function
-///   ABIs are compiled to `i32` so they fit the browser JS bridge cleanly,
-///   and the server no-op stubs must match the compiler-emitted import.
-///
-/// Both conventions coexist in the same registry file; the `hosts` field
-/// tells them apart. Anything with `browser` in `hosts` is a plugin-side
-/// function → PluginBridge convention. Everything else (pure server layer 2
-/// or 3) → HostBridge convention.
-#[derive(Copy, Clone)]
-enum TypeConvention {
-    HostBridge,
-    PluginBridge,
-}
-
-fn convention_for(hosts: &[String]) -> TypeConvention {
-    if hosts.iter().any(|h| h == "browser") {
-        TypeConvention::PluginBridge
-    } else {
-        TypeConvention::HostBridge
-    }
-}
-
-fn expand_param_type(t: &str, conv: TypeConvention) -> Vec<&str> {
+/// `integer` is a 64-bit signed value on every bridge (registry header,
+/// TYPE EXPANSION RULES): it expands to `i64` for host-bridge, server and
+/// browser-hosted (plugin) functions alike.
+fn expand_param_type(t: &str) -> Vec<&str> {
     match t {
         "string" => vec!["i32", "i32"],
-        "integer" => match conv {
-            TypeConvention::HostBridge => vec!["i64"],
-            TypeConvention::PluginBridge => vec!["i32"],
-        },
+        "integer" => vec!["i64"],
         "number" => vec!["f64"],
         "boolean" => vec!["i32"],
         "i32" => vec!["i32"],
@@ -112,7 +80,7 @@ fn expand_param_type(t: &str, conv: TypeConvention) -> Vec<&str> {
     }
 }
 
-fn expand_return_type(t: &str, conv: TypeConvention) -> Option<&str> {
+fn expand_return_type(t: &str) -> Option<&str> {
     match t {
         "void" => None,
         "ptr" => Some("i32"),
@@ -120,10 +88,7 @@ fn expand_return_type(t: &str, conv: TypeConvention) -> Option<&str> {
         "i32" => Some("i32"),
         "i64" => Some("i64"),
         "boolean" => Some("i32"),
-        "integer" => match conv {
-            TypeConvention::HostBridge => Some("i64"),
-            TypeConvention::PluginBridge => Some("i32"),
-        },
+        "integer" => Some("i64"),
         "number" => Some("f64"),
         "any" => Some("i32"),
         other => panic!("Unknown return type in registry: '{}'", other),
@@ -135,12 +100,11 @@ fn single_import_wat(
     name: &str,
     params: &[String],
     returns: &str,
-    conv: TypeConvention,
 ) -> String {
     let mut wat = format!("(module\n  (import \"{}\" \"{}\" (func", module, name);
     let wasm_params: Vec<&str> = params
         .iter()
-        .flat_map(|t| expand_param_type(t, conv))
+        .flat_map(|t| expand_param_type(t))
         .collect();
     if !wasm_params.is_empty() {
         wat.push_str(" (param");
@@ -149,7 +113,7 @@ fn single_import_wat(
         }
         wat.push(')');
     }
-    if let Some(ret) = expand_return_type(returns, conv) {
+    if let Some(ret) = expand_return_type(returns) {
         wat.push_str(&format!(" (result {})", ret));
     }
     wat.push_str("))\n)\n");
@@ -202,9 +166,8 @@ fn bridge_covers_registry() {
         (f.layer == 2 || f.layer == 3)
             && (f.hosts.is_empty() || f.hosts.iter().any(|h| h == "server"))
     }) {
-        let conv = convention_for(&func.hosts);
         // Probe canonical name.
-        let wat = single_import_wat(&func.module, &func.name, &func.params, &func.returns, conv);
+        let wat = single_import_wat(&func.module, &func.name, &func.params, &func.returns);
         if let Ok(module) = Module::new(&engine, &wat) {
             let mut store = make_store(&engine);
             if linker.instantiate(&mut store, &module).is_err() {
@@ -214,7 +177,7 @@ fn bridge_covers_registry() {
 
         // Probe every alias.
         for alias in &func.aliases {
-            let wat = single_import_wat(&func.module, alias, &func.params, &func.returns, conv);
+            let wat = single_import_wat(&func.module, alias, &func.params, &func.returns);
             if let Ok(module) = Module::new(&engine, &wat) {
                 let mut store = make_store(&engine);
                 if linker.instantiate(&mut store, &module).is_err() {
@@ -243,7 +206,7 @@ fn bridge_covers_registry() {
 }
 
 /// Probe every registry entry whose name starts with `prefix` against the
-/// server linker, using the convention the compiler emits for it, and return
+/// server linker, using the signature the compiler emits for it, and return
 /// the entries that fail to link.
 fn stub_signature_mismatches(prefix: &str) -> Vec<String> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -269,8 +232,7 @@ fn stub_signature_mismatches(prefix: &str) -> Vec<String> {
 
     let mut mismatched: Vec<String> = Vec::new();
     for func in funcs {
-        let conv = convention_for(&func.hosts);
-        let wat = single_import_wat(&func.module, &func.name, &func.params, &func.returns, conv);
+        let wat = single_import_wat(&func.module, &func.name, &func.params, &func.returns);
         let module = Module::new(&engine, &wat).expect("generated WAT must be valid");
         let mut store = make_store(&engine);
         if let Err(e) = linker.instantiate(&mut store, &module) {
@@ -283,8 +245,7 @@ fn stub_signature_mismatches(prefix: &str) -> Vec<String> {
 /// The server registers no-op stubs for browser-hosted frame.client `_api_*`
 /// bridges so modules that also contain client code (form:/send: blocks)
 /// instantiate on the server. Those stubs must match the compiler-emitted
-/// import exactly, which follows the PluginBridge convention (`integer` →
-/// `i32`) for every registry entry with `browser` in `hosts`.
+/// import exactly: `integer` is `i64` here too, as on every bridge.
 #[test]
 fn api_stubs_match_registry_signatures() {
     let mismatched = stub_signature_mismatches("_api_");
@@ -297,9 +258,9 @@ fn api_stubs_match_registry_signatures() {
 }
 
 /// The frame.client `live.*` (WebSocket) and `feed.*` (SSE) bridges are
-/// browser-hosted plugin bridges too: the compiler emits `integer` as `i32`
-/// for them (`live.send(connId, msg)` imports `(i32, i32, i32) -> i32`), so
-/// the server stubs must use the same convention or a module that contains a
+/// browser-hosted plugin bridges too: the compiler emits `integer` as `i64`
+/// for them (`live.send(connId, msg)` imports `(i64, i32, i32) -> i64`), so
+/// the server stubs must use the same signature or a module that contains a
 /// `live.*` / `feed.*` call fails to instantiate on the server.
 #[test]
 fn live_and_feed_stubs_match_registry_signatures() {

@@ -22,7 +22,20 @@ Known considerations and areas to watch. Read before modifying server code.
 
 ---
 
-## 3. Planned Improvements
+## 3. Integer Width (64-bit since 1.9.133)
+
+**What:** Clean `integer` is a 64-bit signed value. Every bridge whose registry designator is `"integer"` takes and returns WASM `i64`, on host bridges and plugin bridges (frame.canvas, frame.ui, frame.client `_api_*` / `_live_*` / `_feed_*`) alike. Raw designators keep their width: `"i32"`, `"boolean"`, `"handler"`, `"string"`, `"ptr"` and `"any"` are `i32`; `"i64"` is `i64`; `"number"` is `f64`.
+
+**Where:** `src/bridge_*_stubs.rs`, `tests/bridge_contract_test.rs`, `tests/bridge_compliance_test.rs`, `tests/canvas_stubs_test.rs`, `tests/ui_stubs_test.rs`, `tools/gen_*_stubs.py`.
+
+**Watch for:**
+- Handlers the server calls with no arguments (jobs, WebSocket, SSE) may return `i64`; `wasm.rs::call_export_discarding_result` calls them through their own type. Do not go back to `get_typed_func::<(), i32>` there.
+- Boxed `any` (BOXED_ANY_ABI): every JSON integer that fits in i64 decodes to tag 1 with the exact value; only integers outside i64 become tag 3. Tag 1 encodes as the exact i64. Never route an integer through f64.
+- Modules built with the 32-bit integer ABI (compiler <= 0.33.202) fail at instantiation with `incompatible import type`.
+
+---
+
+## 4. Planned Improvements
 
 - Windows process checking (`core/frame.rs`) — not yet implemented
 - Plugin checksum verification (`plugin/registry.rs`) — planned

@@ -5,6 +5,29 @@ All notable changes to Clean Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.133] — 64-bit integer bridge ABI (breaking)
+
+### Changed (ABI-breaking)
+
+- Clean `integer` is now 64-bit on every bridge. All 266 registry functions
+  whose `params` or `returns` contain `"integer"` now take and return WASM
+  `i64` at those positions. 251 of them changed: the frame.canvas,
+  frame.ui, frame.client (`_api_*`, `_live_*`, `_feed_*`) and console/memory
+  stubs (`_panic`, `_log_*`, `_parse_int`, `_alloc_string`, `_memory_copy`,
+  `_memory_fill`, ...) that used `i32` there. The other 15 (`print_integer`,
+  `_server_sleep`, `_assert`, ...) were already `i64`. Raw `"i32"`, `"boolean"`,
+  `"handler"`, `"string"`, `"ptr"` and `"any"` stay `i32`.
+- Modules compiled by compiler 0.33.202 or older do not link against this
+  server (`incompatible import type`). Rebuild them with the new compiler.
+- Job, WebSocket and SSE handlers are called through their own export type,
+  so a handler returning `integer` (`() -> i64`) runs.
+- `json.decode`: every JSON integer that fits in i64 is a boxed `integer`
+  (tag 1) with its exact value; only integers outside i64 become `number`
+  (tag 3). The old rule cut off at 2^53. `json.encode` prints tag-1 values
+  exactly, so 9007199254740993, i64 min and i64 max round-trip.
+- Legacy `array_*` callbacks receive `i64` arguments when the callback
+  declares them.
+
 ## [Post-1.0 / Unreleased] — current version `1.9.87`
 
 This CHANGELOG was frozen at v1.0.0 (2024-12-07) and went unmaintained while
