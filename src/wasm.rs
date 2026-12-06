@@ -1584,11 +1584,11 @@ impl WasmInstance {
     }
 
     /// Verify a JWT with the application's configured secret and algorithm
-    /// by calling frame.auth's generated `jwt_verify(token)` helper. Returns
-    /// the verified claims JSON, or `None` when the token is invalid, expired,
-    /// or the module has no JWT configuration.
+    /// by calling frame.auth's generated `__auth_jwt_verify(token)` helper.
+    /// Returns the verified claims JSON, or `None` when the token is invalid,
+    /// expired, or the module has no JWT configuration.
     pub fn verify_bearer_token(&self, token: &str) -> Option<String> {
-        match self.call_string_export("jwt_verify", Some(token)) {
+        match self.call_string_export("__auth_jwt_verify", Some(token)) {
             Ok(Some(claims)) if !claims.trim().is_empty() => Some(claims),
             Ok(_) => None,
             Err(e) => {

@@ -3638,6 +3638,8 @@ fn json_value_to_string(v: &serde_json::Value) -> String {
 /// Replace custom component element tags with their registered server-side HTML.
 ///
 /// For each `<tag-name [attrs]>...</tag-name>` where `tag-name` contains a hyphen:
+/// - If `client="only"`: emit the empty wrapper `<div data-island="tag-name" data-client="only"></div>`
+///   (no server render; the browser renders it on hydration)
 /// - If registered: emit `<div data-island="tag-name" data-client="MODE">HTML</div>`
 /// - If unregistered but has `client` attr: emit `<div data-island="tag-name" data-client="MODE"></div>`
 ///
@@ -3709,7 +3711,14 @@ fn expand_component_tags(
         };
 
         // Decide what to emit
-        let replacement = if let Some(registered_html) = registry.get(&tag_name) {
+        let replacement = if client_val.as_deref() == Some("only") {
+            // client="only": no server render, children included; the
+            // browser renders the element when it hydrates it (gap UI-06).
+            format!(
+                "<div data-island=\"{}\" data-client=\"only\"></div>",
+                tag_name
+            )
+        } else if let Some(registered_html) = registry.get(&tag_name) {
             let mode = client_val.as_deref().unwrap_or("on");
             format!(
                 "<div data-island=\"{}\" data-client=\"{}\">{}</div>",
@@ -7215,6 +7224,44 @@ mod tests {
             .expect("commit_message must decode as a string");
         assert!(commit_message.contains('`'));
         assert!(commit_message.contains('\u{2014}'));
+    }
+
+    #[test]
+    fn expand_component_tags_only_mode_gets_no_server_render() {
+        // client="only" means no server render (frame.ui gap UI-06): the
+        // island wrapper stays empty and the browser fills it on hydration.
+        let mut registry = std::collections::HashMap::new();
+        registry.insert("live-chat".to_string(), "<p>server chat</p>".to_string());
+
+        let html = r#"<main><live-chat client="only"></live-chat></main>"#;
+        assert_eq!(
+            expand_component_tags(html, &registry),
+            r#"<main><div data-island="live-chat" data-client="only"></div></main>"#
+        );
+
+        // Children of an `only` tag are not rendered on the server either.
+        let html = r#"<live-chat client="only"><b>slot</b></live-chat>"#;
+        assert_eq!(
+            expand_component_tags(html, &registry),
+            r#"<div data-island="live-chat" data-client="only"></div>"#
+        );
+        let html = r#"<other-widget client="only"><b>slot</b></other-widget>"#;
+        assert_eq!(
+            expand_component_tags(html, &registry),
+            r#"<div data-island="other-widget" data-client="only"></div>"#
+        );
+
+        // The other modes keep the server render inside the wrapper.
+        for mode in ["on", "visible", "idle"] {
+            let html = format!(r#"<live-chat client="{}"></live-chat>"#, mode);
+            assert_eq!(
+                expand_component_tags(&html, &registry),
+                format!(
+                    r#"<div data-island="live-chat" data-client="{}"><p>server chat</p></div>"#,
+                    mode
+                )
+            );
+        }
     }
 
     #[test]

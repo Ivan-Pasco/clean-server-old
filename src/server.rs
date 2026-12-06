@@ -1798,8 +1798,10 @@ mod tests {
     }
 
     /// A module shaped like a frame.auth application: it exports the
-    /// generated `__auth_build_cookie_header` and `jwt_verify` helpers.
-    /// `jwt_verify` accepts exactly the token `abc.def.g`.
+    /// generated `__auth_build_cookie_header` and `__auth_jwt_verify` helpers.
+    /// `__auth_jwt_verify` accepts exactly the token `abc.def.g`.
+    // Updated: convergence gap lib-auth AUT-45 — frame.auth's generated
+    // helpers use internal `__auth_*` names; the host calls those.
     fn auth_module() -> Vec<u8> {
         auth_module_with("")
     }
@@ -1824,7 +1826,7 @@ mod tests {
     (local.get $p))
   (func (export "main"))
   (func (export "__auth_build_cookie_header") (param i32) (result i32) (i32.const 1024))
-  (func (export "jwt_verify") (param $t i32) (result i32)
+  (func (export "__auth_jwt_verify") (param $t i32) (result i32)
     (local $i i32)
     (if (i32.ne (i32.load (local.get $t)) (i32.load (i32.const 3072)))
       (then (return (i32.const 4000))))
