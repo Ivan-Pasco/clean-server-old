@@ -219,26 +219,24 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
         },
     )?;
 
-    // input_range(prompt_ptr, prompt_len, min, max) -> i32
+    // input_range(prompt_ptr, prompt_len, min: i64, max: i64) -> i64: the
+    // bounds and the result are Clean integers (decision 2.9).
     linker.func_wrap(
         "env",
         "input_range",
         |mut caller: Caller<'_, S>,
          prompt_ptr: i32,
          prompt_len: i32,
-         min: i32,
-         max: i32|
-         -> anyhow::Result<i32> {
+         min: i64,
+         max: i64|
+         -> anyhow::Result<i64> {
             if !caller.data().stdin_input() {
                 return Ok(min);
             }
             let prompt = read_raw_string(&mut caller, prompt_ptr, prompt_len).unwrap_or_default();
             let hint = format!("Please enter a whole number from {} to {}.", min, max);
             stdin_prompt(&prompt, &hint, |line| {
-                // In range, so the value fits the i32 result exactly.
-                parse_integer(line)
-                    .filter(|n| (i64::from(min)..=i64::from(max)).contains(n))
-                    .map(|n| n as i32)
+                parse_integer(line).filter(|n| (min..=max).contains(n))
             })
         },
     )?;

@@ -32,7 +32,7 @@
   (import "env" "input_integer" (func (param i32) (result i64)))
   (import "env" "input_float" (func (param i32) (result f64)))
   (import "env" "input_yesno" (func (param i32) (result i32)))
-  (import "env" "input_range" (func (param i32 i32 i32 i32) (result i32)))
+  (import "env" "input_range" (func (param i32 i32 i64 i64) (result i64)))
   ;; Runtime error handler every compiled module imports: length-prefixed
   ;; message pointer, logs to stderr, returns 0.
   (import "env" "error" (func (param i32) (result i32)))

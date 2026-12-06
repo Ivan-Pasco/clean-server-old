@@ -385,3 +385,50 @@ fn compiler_emitted_status_and_port_past_2_pow_32_are_not_wrapped() {
     let len = u32::from_le_bytes(memory.data(&store)[ptr..ptr + 4].try_into().unwrap());
     assert_eq!(len, 8);
 }
+
+/// `input_range` takes its bounds and returns its result as integers, and
+/// `_test_response_status` returns the status as an integer (decision 2.9;
+/// the response handle stays an opaque i32). Without a console the server
+/// answers `min`, which past 2^31 must come back whole.
+#[test]
+fn input_range_and_test_response_status_are_i64() {
+    instantiate(
+        r#"(module
+          (import "env" "input_range" (func (param i32 i32 i64 i64) (result i64)))
+          (import "env" "_test_response_status" (func (param i32) (result i64))))"#,
+    )
+    .expect("i64 signatures link");
+
+    for import in [
+        r#"(import "env" "input_range" (func (param i32 i32 i32 i32) (result i32)))"#,
+        r#"(import "env" "_test_response_status" (func (param i32) (result i32)))"#,
+    ] {
+        let err = instantiate(&format!("(module {})", import))
+            .expect_err("i32 signature must be rejected");
+        assert!(
+            err.contains("incompatible import type"),
+            "unexpected error for {}: {}",
+            import,
+            err
+        );
+    }
+
+    let wat = r#"(module
+      (import "env" "input_range" (func $range (param i32 i32 i64 i64) (result i64)))
+      (import "env" "_test_response_status" (func $status (param i32) (result i64)))
+      (memory (export "memory") 1)
+      (data (i32.const 16) "pick")
+      (func (export "range") (param i64 i64) (result i64)
+        (call $range (i32.const 16) (i32.const 4) (local.get 0) (local.get 1)))
+      (func (export "status") (param i32) (result i64) (call $status (local.get 0))))"#;
+    let (mut store, instance) = store_with(WasmState::new(Arc::new(Router::new())), wat);
+    let range = instance
+        .get_typed_func::<(i64, i64), i64>(&mut store, "range")
+        .unwrap();
+    let min = (1i64 << 32) + 7;
+    assert_eq!(range.call(&mut store, (min, min + 10)).unwrap(), min);
+    let status = instance
+        .get_typed_func::<i32, i64>(&mut store, "status")
+        .unwrap();
+    assert_eq!(status.call(&mut store, 12345).unwrap(), -1);
+}

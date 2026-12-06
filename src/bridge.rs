@@ -5228,17 +5228,18 @@ fn register_test_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()> 
     });
 
     // _test_response_status - Get HTTP status from a test response handle
-    // Signature: (handle: i32) -> i32
+    // Signature: (handle: i32) -> i64 (the status is a Clean integer,
+    // decision 2.9; the handle is opaque)
     // Returns: status code (e.g. 200), or -1 if handle unknown
     register_bridge_fn!(linker, "_test_response_status", |caller: Caller<
         '_,
         WasmState,
     >,
                                                           handle: i32|
-     -> i32 {
+     -> i64 {
         let state = caller.data();
         match state.test_responses.get(&handle) {
-            Some(r) => r.status,
+            Some(r) => i64::from(r.status),
             None => {
                 debug!("_test_response_status: unknown handle {}", handle);
                 -1

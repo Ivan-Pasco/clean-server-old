@@ -1007,8 +1007,11 @@ async fn test_split_empty_delimiter_gives_one_element_per_byte() {
 
 #[tokio::test]
 async fn test_print_writes_each_byte_of_a_multibyte_character() {
-    // Issue #4: iterating "héllo" yields one-byte strings, two of them the
-    // halves of "é"; print writes each byte unchanged with its newline.
+    // Issue #4: print writes the bytes of its text unchanged with its
+    // newline, a multi-byte character included.
+    // Updated: convergence decision 02-types-functions-modules 2.13 (one
+    // character is one Unicode code point, compiler 0.33.204+): iterating
+    // "héllo" yields "é" whole, so its two bytes are printed together.
     let source = "start:\n\
                   \titerate ch in \"h\u{e9}llo\"\n\
                   \t\tprint(ch)\n";
@@ -1016,7 +1019,7 @@ async fn test_print_writes_each_byte_of_a_multibyte_character() {
     assert_eq!(
         out,
         [
-            0x68, 0x0a, 0xc3, 0x0a, 0xa9, 0x0a, 0x6c, 0x0a, 0x6c, 0x0a, 0x6f, 0x0a
+            0x68, 0x0a, 0xc3, 0xa9, 0x0a, 0x6c, 0x0a, 0x6c, 0x0a, 0x6f, 0x0a
         ],
         "stdout as text: {:?}",
         String::from_utf8_lossy(&out)
