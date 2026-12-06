@@ -291,7 +291,7 @@ pub struct WasmState {
     /// Tasks handed over by `_async_fire_slot` (`background` / `later`), as
     /// `(slot, env)`. They run in order once the entry point that started
     /// them has returned (`run_async_tasks`, HOST_BRIDGE.md §Async).
-    pub async_tasks: std::collections::VecDeque<(i32, i32)>,
+    pub async_tasks: host_bridge::AsyncTaskQueue,
     /// SMTP configuration and last-error state for email bridge functions
     pub smtp_state: SharedSmtpState,
     /// Shared WebSocket server state (connections, rooms, route registry).
@@ -682,6 +682,10 @@ impl WasmStateCore for WasmState {
 
     fn memory_mut(&mut self) -> &mut WasmMemory {
         &mut self.memory
+    }
+
+    fn async_tasks(&mut self) -> &mut host_bridge::AsyncTaskQueue {
+        &mut self.async_tasks
     }
 
     fn db_bridge(&self) -> Option<host_bridge::SharedDbBridge> {
@@ -1579,18 +1583,11 @@ pub fn create_shared_instance_with_config(
 
 /// Run the tasks the entry point just called handed over with
 /// `_async_fire_slot`, in order, including the ones those tasks start
-/// (HOST_BRIDGE.md §Async). A task is the function at its `slot` in
-/// `__indirect_function_table`, called with its environment block; one that
-/// traps is logged and the rest still run — a task's failure does not reach
-/// the code that started it (specification 19-async.md).
+/// (HOST_BRIDGE.md §Async). The queue and the runner are host-bridge's; a
+/// task that traps is logged there and the rest still run — a task's failure
+/// does not reach the code that started it (specification 19-async.md).
 pub fn run_async_tasks(store: &mut Store<WasmState>, instance: &Instance) {
-    while let Some((slot, env)) = store.data_mut().async_tasks.pop_front() {
-        let result = async_task_function(&mut *store, instance, slot)
-            .and_then(|task| task.call(&mut *store, env).map_err(|e| e.to_string()));
-        if let Err(e) = result {
-            warn!("background task (slot {}) failed: {}", slot, e);
-        }
-    }
+    host_bridge::run_async_tasks(store, instance);
 }
 
 /// Run a finished handler's tasks off the request path: on the blocking
@@ -1606,25 +1603,6 @@ fn finish_async_tasks(mut store: Store<WasmState>, instance: Instance) {
         }
         Err(_) => run_async_tasks(&mut store, &instance),
     }
-}
-
-/// The task function `(env: i32) -> i32` at `slot` of the module's
-/// `__indirect_function_table`.
-fn async_task_function(
-    mut store: impl wasmtime::AsContextMut<Data = WasmState>,
-    instance: &Instance,
-    slot: i32,
-) -> Result<wasmtime::TypedFunc<i32, i32>, String> {
-    let table = instance
-        .get_table(&mut store, "__indirect_function_table")
-        .ok_or_else(|| "module exports no __indirect_function_table".to_string())?;
-    let func = u64::try_from(slot)
-        .ok()
-        .and_then(|index| table.get(&mut store, index))
-        .and_then(|entry| entry.as_func().flatten().copied())
-        .ok_or_else(|| format!("async task slot {} holds no function", slot))?;
-    func.typed::<i32, i32>(&store)
-        .map_err(|e| format!("async task slot {} has the wrong signature: {}", slot, e))
 }
 
 #[cfg(test)]

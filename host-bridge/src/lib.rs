@@ -30,8 +30,11 @@ pub use wasm_linker::{
     // Helper functions
     read_string_from_caller,
     register_all_functions,
+    run_async_tasks,
     write_bytes_to_caller,
     write_string_to_caller,
+    AsyncTaskFailure,
+    AsyncTaskQueue,
     AuthContext,
     RequestContext,
     SharedDbBridge,

@@ -4,12 +4,18 @@
 //! that allows host functions to work with any compatible state type.
 
 use crate::{DbBridge, OpenTransaction};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use tokio::sync::RwLock as TokioRwLock;
 
 /// Shared database bridge type
 pub type SharedDbBridge = Arc<TokioRwLock<DbBridge>>;
+
+/// Tasks handed over by `_async_fire_slot`, oldest first, as
+/// `(slot, env)`: the task function's index in the module's
+/// `__indirect_function_table` and its environment block
+/// (HOST_BRIDGE.md § Async).
+pub type AsyncTaskQueue = VecDeque<(i32, i32)>;
 
 // ============================================================================
 // CORE TRAIT - Implement this to use host-bridge functions with any state
@@ -25,12 +31,14 @@ pub type SharedDbBridge = Arc<TokioRwLock<DbBridge>>;
 /// ```ignore
 /// struct MyServerState {
 ///     memory: WasmMemory,
+///     async_tasks: AsyncTaskQueue,
 ///     router: MyRouter,  // Server-specific
 /// }
 ///
 /// impl WasmStateCore for MyServerState {
 ///     fn memory(&self) -> &WasmMemory { &self.memory }
 ///     fn memory_mut(&mut self) -> &mut WasmMemory { &mut self.memory }
+///     fn async_tasks(&mut self) -> &mut AsyncTaskQueue { &mut self.async_tasks }
 /// }
 /// ```
 pub trait WasmStateCore: Send + 'static {
@@ -39,6 +47,20 @@ pub trait WasmStateCore: Send + 'static {
 
     /// Get mutable reference to memory allocator
     fn memory_mut(&mut self) -> &mut WasmMemory;
+
+    /// The queue `_async_fire_slot` appends to. The host drains it with
+    /// `run_async_tasks` once the entry point that started the tasks has
+    /// returned — each host decides when that is (HOST_BRIDGE.md § Async).
+    fn async_tasks(&mut self) -> &mut AsyncTaskQueue;
+
+    /// Whether `input`, `input_integer`, `input_float`, `input_yesno` and
+    /// `input_range` read lines from the process's stdin (a console program).
+    /// `false` (the default) is a host with no console, such as an HTTP
+    /// server: the input functions then return the type's zero value
+    /// without reading.
+    fn stdin_input(&self) -> bool {
+        false
+    }
 
     /// Get database bridge (optional, returns None by default)
     fn db_bridge(&self) -> Option<SharedDbBridge> {
@@ -354,6 +376,10 @@ pub struct WasmState {
     /// Cached last_insert_id from the most recent INSERT in this state.
     /// See `WasmStateCore::last_insert_id` for the rationale.
     pub last_insert_id: Option<i64>,
+    /// Tasks handed over by `_async_fire_slot` (see `WasmStateCore::async_tasks`)
+    pub async_tasks: AsyncTaskQueue,
+    /// Input functions read stdin (see `WasmStateCore::stdin_input`)
+    pub stdin_input: bool,
 }
 
 /// Router interface for HTTP server integration
@@ -384,6 +410,8 @@ impl WasmState {
             router: None,
             open_transaction: None,
             last_insert_id: None,
+            async_tasks: AsyncTaskQueue::new(),
+            stdin_input: false,
         }
     }
 
@@ -400,6 +428,8 @@ impl WasmState {
             router: None,
             open_transaction: None,
             last_insert_id: None,
+            async_tasks: AsyncTaskQueue::new(),
+            stdin_input: false,
         }
     }
 
@@ -439,6 +469,14 @@ impl WasmStateCore for WasmState {
 
     fn memory_mut(&mut self) -> &mut WasmMemory {
         &mut self.memory
+    }
+
+    fn async_tasks(&mut self) -> &mut AsyncTaskQueue {
+        &mut self.async_tasks
+    }
+
+    fn stdin_input(&self) -> bool {
+        self.stdin_input
     }
 
     fn db_bridge(&self) -> Option<SharedDbBridge> {
