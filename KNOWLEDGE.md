@@ -30,7 +30,7 @@ Known considerations and areas to watch. Read before modifying server code.
 
 **Watch for:**
 - Handlers the server calls with no arguments (jobs, WebSocket, SSE) may return `i64`; `wasm.rs::call_export_discarding_result` calls them through their own type. Do not go back to `get_typed_func::<(), i32>` there.
-- A value the program sees as an integer (id, count, port, status code, duration) is `"integer"` in the registry, so `i64` here (1.9.134: `_req_param_int`, `_auth_user_id`, ports, jobs, ...). Convert to the narrower Rust type with `try_from` and reject or saturate; never `as u16`/`as u32`, which wraps 2^32 + 80 onto port 80. User ids are `i64` in `SessionData`, `SessionIdentity` and `AuthContext`.
+- A value the program sees as an integer (id, count, port, status code, duration) is `"integer"` in the registry, so `i64` here (1.9.134: `_req_param_int`, `_auth_user_id`, ports, jobs, ...; 1.9.135: the compiler-emitted `_http_respond`, `_res_status`, `_http_listen`, `_db_execute`, `input_integer`, ...). Convert to the narrower Rust type with `try_from` and reject or saturate; never `as u16`/`as u32`, which wraps 2^32 + 80 onto port 80. User ids are `i64` in `SessionData`, `SessionIdentity` and `AuthContext`.
 - Boxed `any` (BOXED_ANY_ABI): every JSON integer that fits in i64 decodes to tag 1 with the exact value; only integers outside i64 become tag 3. Tag 1 encodes as the exact i64. Never route an integer through f64.
 - Modules built with the 32-bit integer ABI (compiler <= 0.33.202) fail at instantiation with `incompatible import type`.
 

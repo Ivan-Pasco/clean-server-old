@@ -34,8 +34,9 @@ use std::sync::Arc;
 ///    return value that used to trap the server.
 const DRIVER_WAT: &str = r#"
 (module
+  ;; Updated: convergence decision 2.9 — the status is an integer (i64)
   (import "env" "_http_redirect"
-    (func $redirect (param i32 i32 i32) (result i32)))
+    (func $redirect (param i64 i32 i32) (result i32)))
 
   (memory (export "memory") 2)
   (global (export "__heap_ptr") (mut i32) (i32.const 65536))
@@ -50,7 +51,7 @@ const DRIVER_WAT: &str = r#"
     (i32.store8 (i32.const 21) (i32.const 110))  ;; 'n'
 
     ;; Set the pending redirect on the host side.
-    (drop (call $redirect (i32.const 302) (i32.const 16) (i32.const 6)))
+    (drop (call $redirect (i64.const 302) (i32.const 16) (i32.const 6)))
 
     ;; Stamp a fake "boxed-any" at offset 64. The first 4 bytes are a
     ;; little-endian length of 5 (so read_string_from_memory will attempt to

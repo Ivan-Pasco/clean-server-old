@@ -18,7 +18,8 @@ use tokio::sync::RwLock;
 /// `count_inside`).
 const DRIVER_WAT: &str = r#"
 (module
-  (import "env" "_db_execute" (func $exec (param i32 i32 i32 i32) (result i32)))
+  ;; Updated: convergence decision 2.9 — affected rows are i64
+  (import "env" "_db_execute" (func $exec (param i32 i32 i32 i32) (result i64)))
   (import "env" "_db_query" (func $query (param i32 i32 i32 i32) (result i32)))
   (import "env" "_db_begin" (func $begin (result i32)))
   (import "env" "_db_commit" (func $commit (result i32)))

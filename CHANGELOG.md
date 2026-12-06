@@ -5,6 +5,22 @@ All notable changes to Clean Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.135] — compiler-emitted integer bridges on i64 (breaking)
+
+### Changed (ABI-breaking)
+
+- The imports the compiler emits itself now carry user integers as WASM
+  `i64` too (decision 2.9): `_http_respond`, `_http_redirect`,
+  `_res_status`, `_res_redirect` (status), `_http_listen` (port),
+  `_db_execute` (affected rows), `_session_store` (ttl, param 3),
+  `input_integer` (result), `http_set_timeout`, `http_set_max_redirects`,
+  `http_get_response_code` and `_crypto_random_bytes` / `_crypto_random_hex`
+  (byte count). Needs the matching compiler; programs built by 0.33.203 or
+  older do not link.
+- A response status outside 100..=599 answers 500 instead of a status
+  wrapped to 16 bits; a listen port past 65535 is rejected (-1).
+- `input_integer` reads the full 64-bit range.
+
 ## [1.9.134] — user-facing integers on i64 bridges (breaking)
 
 ### Changed (ABI-breaking)

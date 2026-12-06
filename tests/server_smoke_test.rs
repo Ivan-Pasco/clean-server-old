@@ -139,10 +139,10 @@ fn server_boots_serves_and_shuts_down() {
 fn listen_module(port: u16) -> Vec<u8> {
     let wat = format!(
         r#"(module
-  (import "env" "_http_listen" (func $listen (param i32) (result i32)))
+  (import "env" "_http_listen" (func $listen (param i64) (result i32))) ;; Updated: convergence decision 2.9
   (memory (export "memory") 1)
   (global (export "__heap_ptr") i32 (i32.const 65536))
-  (func (export "main") (drop (call $listen (i32.const {port}))))
+  (func (export "main") (drop (call $listen (i64.const {port}))))
 )"#
     );
     wat::parse_str(&wat).expect("listen module WAT")

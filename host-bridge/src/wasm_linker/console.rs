@@ -180,11 +180,11 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
         },
     )?;
 
-    // input_integer(prompt) -> i32
+    // input_integer(prompt) -> i64 (a Clean integer, decision 2.9)
     linker.func_wrap(
         "env",
         "input_integer",
-        |mut caller: Caller<'_, S>, prompt_ptr: i32| -> anyhow::Result<i32> {
+        |mut caller: Caller<'_, S>, prompt_ptr: i32| -> anyhow::Result<i64> {
             if !caller.data().stdin_input() {
                 return Ok(0);
             }
@@ -235,7 +235,10 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
             let prompt = read_raw_string(&mut caller, prompt_ptr, prompt_len).unwrap_or_default();
             let hint = format!("Please enter a whole number from {} to {}.", min, max);
             stdin_prompt(&prompt, &hint, |line| {
-                parse_integer(line).filter(|n| (min..=max).contains(n))
+                // In range, so the value fits the i32 result exactly.
+                parse_integer(line)
+                    .filter(|n| (i64::from(min)..=i64::from(max)).contains(n))
+                    .map(|n| n as i32)
             })
         },
     )?;
@@ -310,8 +313,8 @@ fn prompt_line<T>(
 
 /// A whole number that fits the `input_integer` result; partial matches such
 /// as `12abc` are rejected.
-fn parse_integer(line: &str) -> Option<i32> {
-    line.trim().parse::<i32>().ok()
+fn parse_integer(line: &str) -> Option<i64> {
+    line.trim().parse::<i64>().ok()
 }
 
 /// A finite number; partial matches, `inf` and `NaN` are rejected.
@@ -373,6 +376,14 @@ mod tests {
         let (value, out) = run("12abc\n\n 42 \n", "Age? ", INTEGER_HINT, parse_integer);
         assert_eq!(value.unwrap(), 42);
         assert_eq!(out, format!("Age? {h}\nAge? {h}\nAge? ", h = INTEGER_HINT));
+    }
+
+    #[test]
+    fn integer_input_is_64_bit() {
+        // decision 2.9: a Clean integer is i64, so input past 2^31 is exact.
+        assert_eq!(parse_integer("8589934599"), Some(8_589_934_599));
+        assert_eq!(parse_integer("-9223372036854775808"), Some(i64::MIN));
+        assert_eq!(parse_integer("9223372036854775808"), None);
     }
 
     #[test]

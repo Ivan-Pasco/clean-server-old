@@ -512,11 +512,11 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
     linker.func_wrap(
         "env",
         "http_set_timeout",
-        |_: Caller<'_, S>, timeout_ms: i32| {
+        |_: Caller<'_, S>, timeout_ms: i64| {
             let ms = if timeout_ms <= 0 {
                 30000
             } else {
-                timeout_ms as u64
+                timeout_ms.unsigned_abs()
             };
             debug!("http_set_timeout: {}ms", ms);
             HTTP_CONFIG.with(|config| {
@@ -529,8 +529,12 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
     linker.func_wrap(
         "env",
         "http_set_max_redirects",
-        |_: Caller<'_, S>, max: i32| {
-            let max = if max < 0 { 10 } else { max as usize };
+        |_: Caller<'_, S>, max: i64| {
+            let max = if max < 0 {
+                10
+            } else {
+                usize::try_from(max).unwrap_or(usize::MAX)
+            };
             debug!("http_set_max_redirects: {}", max);
             HTTP_CONFIG.with(|config| {
                 config.borrow_mut().max_redirects = max;
@@ -552,8 +556,8 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
     )?;
 
     // http_get_response_code - Return status code from the last HTTP response
-    linker.func_wrap("env", "http_get_response_code", |_: Caller<'_, S>| -> i32 {
-        HTTP_LAST_RESPONSE.with(|last| last.borrow().status_code)
+    linker.func_wrap("env", "http_get_response_code", |_: Caller<'_, S>| -> i64 {
+        HTTP_LAST_RESPONSE.with(|last| i64::from(last.borrow().status_code))
     })?;
 
     // http_get_response_headers - Return headers JSON string from the last HTTP response

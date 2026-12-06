@@ -372,7 +372,7 @@ const FULL_CONTRACT_WAT: &str = r#"
   ;; Layer 2 — Database (module "env")
   ;; -----------------------------------------------------------------------
   (import "env" "_db_query"    (func (param i32 i32 i32 i32) (result i32)))
-  (import "env" "_db_execute"  (func (param i32 i32 i32 i32) (result i32)))
+  (import "env" "_db_execute"  (func (param i32 i32 i32 i32) (result i64))) ;; Updated: convergence decision 2.9
   (import "env" "_db_begin"    (func (result i32)))
   (import "env" "_db_commit"   (func (result i32)))
   (import "env" "_db_rollback" (func (result i32)))
@@ -383,7 +383,7 @@ const FULL_CONTRACT_WAT: &str = r#"
   ;; -----------------------------------------------------------------------
 
   ;; _http_listen: (port: i32) -> i32
-  (import "env" "_http_listen" (func (param i32) (result i32)))
+  (import "env" "_http_listen" (func (param i64) (result i32))) ;; Updated: convergence decision 2.9
 
   ;; _http_route: (method_ptr, method_len, path_ptr, path_len, handler_ptr, handler_len) -> i32
   (import "env" "_http_route" (func (param i32 i32 i32 i32 i32 i32) (result i32)))
@@ -417,10 +417,10 @@ const FULL_CONTRACT_WAT: &str = r#"
   ;; -----------------------------------------------------------------------
 
   ;; _http_respond: (status, ct_ptr, ct_len, body_ptr, body_len) -> i32
-  (import "env" "_http_respond"   (func (param i32 i32 i32 i32 i32) (result i32)))
+  (import "env" "_http_respond"   (func (param i64 i32 i32 i32 i32) (result i32))) ;; Updated: convergence decision 2.9
 
   ;; _http_redirect: (status, url_ptr, url_len) -> i32
-  (import "env" "_http_redirect"  (func (param i32 i32 i32) (result i32)))
+  (import "env" "_http_redirect"  (func (param i64 i32 i32) (result i32)))
 
   ;; _http_set_header: (name_ptr, name_len, val_ptr, val_len) -> void (per function-registry.toml)
   ;; _res_set_header:  (name_ptr, name_len, val_ptr, val_len) -> i32 (boolean)
@@ -428,10 +428,10 @@ const FULL_CONTRACT_WAT: &str = r#"
   (import "env" "_res_set_header"  (func (param i32 i32 i32 i32) (result i32)))
 
   ;; _res_redirect: (url_ptr, url_len, status_code) -> i32
-  (import "env" "_res_redirect"   (func (param i32 i32 i32) (result i32)))
+  (import "env" "_res_redirect"   (func (param i32 i32 i64) (result i32)))
 
   ;; _res_status: (code: i32)
-  (import "env" "_res_status"     (func (param i32)))
+  (import "env" "_res_status"     (func (param i64)))
 
   ;; _res_body: (body_ptr, body_len)
   (import "env" "_res_body"       (func (param i32 i32)))
@@ -473,11 +473,11 @@ const FULL_CONTRACT_WAT: &str = r#"
   ;; Layer 3 — Session management (module "env")
   ;;
   ;; _session_store: session_id, key, value use length-prefixed ptrs (i32
-  ;; each), plus two i32 scalar args (ttl, flags).
+  ;; each), plus ttl (i64, a Clean integer) and flags (i32).
   ;; _session_exists / _session_set_csrf use raw (ptr, len) pairs.
   ;; _http_set_cookie uses two length-prefixed ptrs (name_ptr, value_ptr).
   ;; -----------------------------------------------------------------------
-  (import "env" "_session_store"    (func (param i32 i32 i32 i32 i32) (result i32)))
+  (import "env" "_session_store"    (func (param i32 i32 i32 i64 i32) (result i32))) ;; Updated: convergence decision 2.9 (ttl i64)
   (import "env" "_session_get"      (func (result i32)))
   (import "env" "_session_delete"   (func (result i32)))
   (import "env" "_session_exists"   (func (param i32 i32) (result i32)))

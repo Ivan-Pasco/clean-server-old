@@ -278,3 +278,110 @@ fn integer_bridge_values_past_2_pow_32_are_not_wrapped() {
     assert_eq!(redirect.call(&mut store, wrap + 301).unwrap(), -1);
     assert_eq!(redirect.call(&mut store, 301).unwrap(), 0);
 }
+
+/// The imports the compiler emits itself also carry user integers as i64
+/// (decision 2.9): response and redirect status, listen port, affected
+/// rows, session ttl, console integer input, HTTP client timeout /
+/// redirects / response code and random byte counts.
+#[test]
+fn compiler_emitted_integer_bridges_have_i64_slots() {
+    instantiate(
+        r#"(module
+          (import "env" "_http_respond" (func (param i64 i32 i32 i32 i32) (result i32)))
+          (import "env" "_http_redirect" (func (param i64 i32 i32) (result i32)))
+          (import "env" "_res_status" (func (param i64)))
+          (import "env" "_res_redirect" (func (param i32 i32 i64) (result i32)))
+          (import "env" "_http_listen" (func (param i64) (result i32)))
+          (import "env" "_db_execute" (func (param i32 i32 i32 i32) (result i64)))
+          (import "env" "_session_store" (func (param i32 i32 i32 i64 i32) (result i32)))
+          (import "env" "input_integer" (func (param i32) (result i64)))
+          (import "env" "http_set_timeout" (func (param i64)))
+          (import "env" "http_set_max_redirects" (func (param i64)))
+          (import "env" "http_get_response_code" (func (result i64)))
+          (import "env" "_crypto_random_bytes" (func (param i64) (result i32)))
+          (import "env" "_crypto_random_hex" (func (param i64) (result i32))))"#,
+    )
+    .expect("i64 signatures link");
+
+    for import in [
+        r#"(import "env" "_http_respond" (func (param i32 i32 i32 i32 i32) (result i32)))"#,
+        r#"(import "env" "_res_status" (func (param i32)))"#,
+        r#"(import "env" "_http_listen" (func (param i32) (result i32)))"#,
+        r#"(import "env" "_db_execute" (func (param i32 i32 i32 i32) (result i32)))"#,
+        r#"(import "env" "input_integer" (func (param i32) (result i32)))"#,
+        r#"(import "env" "http_get_response_code" (func (result i32)))"#,
+        r#"(import "env" "_crypto_random_hex" (func (param i32) (result i32)))"#,
+    ] {
+        let err = instantiate(&format!("(module {})", import))
+            .expect_err("i32 signature must be rejected");
+        assert!(
+            err.contains("incompatible import type"),
+            "unexpected error for {}: {}",
+            import,
+            err
+        );
+    }
+}
+
+/// Status codes and ports past 2^32 are not wrapped onto valid values:
+/// `_http_listen(2^32 + 80)` is -1, `_res_redirect` with 2^32 + 301 falls
+/// back to 302, and `_http_respond` / `_res_status` with 2^32 + 201 answer
+/// 500 rather than 201.
+#[test]
+fn compiler_emitted_status_and_port_past_2_pow_32_are_not_wrapped() {
+    let wrap = 1i64 << 32;
+    let wat = r#"(module
+      (import "env" "_http_listen" (func $listen (param i64) (result i32)))
+      (import "env" "_res_status" (func $status (param i64)))
+      (import "env" "_http_respond" (func $respond (param i64 i32 i32 i32 i32) (result i32)))
+      (import "env" "_crypto_random_hex" (func $hex (param i64) (result i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 16) "text/plain")
+      (global $heap (export "__heap_ptr") (mut i32) (i32.const 4096))
+      (func (export "malloc") (param $size i32) (result i32)
+        (local $ptr i32)
+        (local.set $ptr (global.get $heap))
+        (global.set $heap
+          (i32.and (i32.add (i32.add (global.get $heap) (local.get $size)) (i32.const 7))
+                   (i32.const -8)))
+        (local.get $ptr))
+      (func (export "listen") (param i64) (result i32) (call $listen (local.get 0)))
+      (func (export "status") (param i64) (call $status (local.get 0)))
+      (func (export "respond") (param i64) (result i32)
+        (call $respond (local.get 0) (i32.const 16) (i32.const 10) (i32.const 16) (i32.const 0)))
+      (func (export "hex") (param i64) (result i32) (call $hex (local.get 0))))"#;
+    let (mut store, instance) = store_with(WasmState::new(Arc::new(Router::new())), wat);
+
+    let listen = instance
+        .get_typed_func::<i64, i32>(&mut store, "listen")
+        .unwrap();
+    assert_eq!(listen.call(&mut store, wrap + 80).unwrap(), -1);
+    assert_eq!(listen.call(&mut store, 8081).unwrap(), 0);
+
+    let status = instance
+        .get_typed_func::<i64, ()>(&mut store, "status")
+        .unwrap();
+    status.call(&mut store, wrap + 201).unwrap();
+    assert_eq!(store.data().pending_status, Some(500));
+    status.call(&mut store, 201).unwrap();
+    assert_eq!(store.data().pending_status, Some(201));
+
+    let respond = instance
+        .get_typed_func::<i64, i32>(&mut store, "respond")
+        .unwrap();
+    respond.call(&mut store, wrap + 201).unwrap();
+    assert_eq!(store.data().pending_status, Some(500));
+
+    // A byte count past 2^32 is refused (empty string), never read as a
+    // small count.
+    let hex = instance
+        .get_typed_func::<i64, i32>(&mut store, "hex")
+        .unwrap();
+    let ptr = hex.call(&mut store, wrap + 4).unwrap() as usize;
+    let memory = instance.get_memory(&mut store, "memory").unwrap();
+    let len = u32::from_le_bytes(memory.data(&store)[ptr..ptr + 4].try_into().unwrap());
+    assert_eq!(len, 0);
+    let ptr = hex.call(&mut store, 4).unwrap() as usize;
+    let len = u32::from_le_bytes(memory.data(&store)[ptr..ptr + 4].try_into().unwrap());
+    assert_eq!(len, 8);
+}

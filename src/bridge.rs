@@ -210,6 +210,19 @@ fn err_body(code: &str, message: &str) -> String {
     .to_string()
 }
 
+/// The HTTP status a program asked for, when it is one (100..=599). Any other
+/// value is a program error and answers 500, never a status wrapped from a
+/// value past 2^16 or 2^32.
+fn http_status(code: i64) -> u16 {
+    match u16::try_from(code) {
+        Ok(c) if (100..=599).contains(&c) => c,
+        _ => {
+            error!("invalid HTTP status {}; answering 500", code);
+            500
+        }
+    }
+}
+
 /// Register HTTP server functions (_http_listen, _http_route, _http_route_protected, _http_serve_static)
 fn register_http_server_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
     // _http_listen - Start listening on a port
@@ -217,16 +230,19 @@ fn register_http_server_functions(linker: &mut Linker<WasmState>) -> RuntimeResu
         .func_wrap(
             "env",
             "_http_listen",
-            |mut caller: Caller<'_, WasmState>, port: i32| -> i32 {
-                if !(1..=65535).contains(&port) {
-                    error!("_http_listen: port {} out of range", port);
-                    return -1;
-                }
+            |mut caller: Caller<'_, WasmState>, port: i64| -> i32 {
+                let port = match u16::try_from(port) {
+                    Ok(p) if p >= 1 => p,
+                    _ => {
+                        error!("_http_listen: port {} out of range", port);
+                        return -1;
+                    }
+                };
                 // The listener is bound after initialization from the shared
                 // runtime config, so the port must land there (the per-instance
                 // field alone dies with the init store).
-                caller.data().runtime_config.write().listen_port = Some(port as u16);
-                caller.data_mut().port = port as u16;
+                caller.data().runtime_config.write().listen_port = Some(port);
+                caller.data_mut().port = port;
                 info!("HTTP server configured to listen on port {}", port);
                 0 // Return 0 for success
             },
@@ -1330,7 +1346,7 @@ fn register_session_management_functions(linker: &mut Linker<WasmState>) -> Runt
              session_id_ptr: i32,
              key_ptr: i32,
              value_ptr: i32,
-             _ttl: i32,
+             _ttl: i64,
              _flags: i32|
              -> i32 {
                 if !check_bridge_permission(&caller, "_session_store") {
@@ -2616,7 +2632,7 @@ fn register_response_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<
             "env",
             "_http_respond",
             |mut caller: Caller<'_, WasmState>,
-             status: i32,
+             status: i64,
              content_type_ptr: i32,
              content_type_len: i32,
              body_ptr: i32,
@@ -2635,7 +2651,7 @@ fn register_response_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<
 
                 // Set response properties
                 let state = caller.data_mut();
-                state.set_status(status as u16);
+                state.set_status(http_status(status));
                 state.add_header("Content-Type".to_string(), with_utf8_charset(&content_type));
                 state.set_body(body.clone());
 
@@ -2652,7 +2668,7 @@ fn register_response_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<
         .func_wrap(
             "env",
             "_http_redirect",
-            |mut caller: Caller<'_, WasmState>, status: i32, url_ptr: i32, url_len: i32| -> i32 {
+            |mut caller: Caller<'_, WasmState>, status: i64, url_ptr: i32, url_len: i32| -> i32 {
                 let url = match read_raw_string(&mut caller, url_ptr, url_len) {
                     Some(s) => s,
                     None => return write_string_to_caller(&mut caller, ""),
@@ -2660,7 +2676,9 @@ fn register_response_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<
 
                 debug!("_http_redirect: status={}, url={}", status, url);
 
-                caller.data_mut().set_redirect(status as u16, url.clone());
+                caller
+                    .data_mut()
+                    .set_redirect(http_status(status), url.clone());
 
                 write_string_to_caller(&mut caller, &url)
             },
@@ -2746,7 +2764,7 @@ fn register_response_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<
             |mut caller: Caller<'_, WasmState>,
              url_ptr: i32,
              url_len: i32,
-             status_code: i32|
+             status_code: i64|
              -> i32 {
                 if !check_bridge_permission(&caller, "_res_redirect") {
                     return 0;
@@ -2779,14 +2797,14 @@ fn register_response_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<
         .map_err(|e| RuntimeError::wasm(format!("Failed to define _res_redirect: {}", e)))?;
 
     // _res_status - Set response status code
-    // Args: code (i32)
+    // Args: code (i64)
     linker
         .func_wrap(
             "env",
             "_res_status",
-            |mut caller: Caller<'_, WasmState>, code: i32| {
+            |mut caller: Caller<'_, WasmState>, code: i64| {
                 debug!("_res_status: {}", code);
-                caller.data_mut().set_status(code as u16);
+                caller.data_mut().set_status(http_status(code));
             },
         )
         .map_err(|e| RuntimeError::wasm(format!("Failed to define _res_status: {}", e)))?;

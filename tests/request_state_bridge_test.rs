@@ -30,7 +30,8 @@ const DRIVER_WAT: &str = r#"
   (import "env" "_i18n_locale" (func $locale (result i32)))
   (import "env" "_i18n_configure" (func $configure (param i32 i32 i32 i32 i32 i32 i32 i32)))
   (import "env" "_i18n_t" (func $t (param i32 i32 i32 i32) (result i32)))
-  (import "env" "_session_store" (func $session_store (param i32 i32 i32 i32 i32) (result i32)))
+  ;; Updated: convergence decision 2.9 — ttl is an integer (i64)
+  (import "env" "_session_store" (func $session_store (param i32 i32 i32 i64 i32) (result i32)))
   (import "env" "_session_get" (func $session_get (result i32)))
   ;; Updated: convergence decision 2.9 — the port is an integer (i64)
   (import "env" "_mcp_http_serve" (func $mcp_serve (param i64 i32 i32) (result i32)))
@@ -60,7 +61,7 @@ const DRIVER_WAT: &str = r#"
     (call $t (local.get 0) (local.get 1) (local.get 2) (local.get 3)))
   ;; session_store(sid_lp, key_lp, value_lp) — Clean length-prefixed pointers
   (func (export "session_store") (param i32 i32 i32) (result i32)
-    (call $session_store (local.get 0) (local.get 1) (local.get 2) (i32.const 0) (i32.const 0)))
+    (call $session_store (local.get 0) (local.get 1) (local.get 2) (i64.const 0) (i32.const 0)))
   (func (export "session_get") (result i32) (call $session_get))
   (func (export "mcp_serve") (param i64 i32 i32) (result i32)
     (call $mcp_serve (local.get 0) (local.get 1) (local.get 2)))

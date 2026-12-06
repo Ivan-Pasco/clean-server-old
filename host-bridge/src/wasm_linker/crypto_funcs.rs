@@ -171,7 +171,7 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
     linker.func_wrap(
         "env",
         "_crypto_random_bytes",
-        |mut caller: Caller<'_, S>, len: i32| -> i32 {
+        |mut caller: Caller<'_, S>, len: i64| -> i32 {
             if len <= 0 || len > 1_048_576 {
                 error!("_crypto_random_bytes: invalid length {}", len);
                 return write_string_to_caller(&mut caller, "");
@@ -192,7 +192,7 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
     linker.func_wrap(
         "env",
         "_crypto_random_hex",
-        |mut caller: Caller<'_, S>, len: i32| -> i32 {
+        |mut caller: Caller<'_, S>, len: i64| -> i32 {
             if len <= 0 || len > 1_048_576 {
                 error!("_crypto_random_hex: invalid length {}", len);
                 return write_string_to_caller(&mut caller, "");

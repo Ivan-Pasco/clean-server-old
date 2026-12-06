@@ -597,8 +597,8 @@ async fn test_guard_redirect_returns_302() {
     let wat = r#"
     (module
       (import "env" "_http_route" (func $http_route (param i32 i32 i32 i32 i32 i32) (result i32)))
-      (import "env" "_http_listen" (func $http_listen (param i32) (result i32)))
-      (import "env" "_res_redirect" (func $res_redirect (param i32 i32 i32) (result i32)))
+      (import "env" "_http_listen" (func $http_listen (param i64) (result i32))) ;; Updated: convergence decision 2.9
+      (import "env" "_res_redirect" (func $res_redirect (param i32 i32 i64) (result i32)))
 
       (memory (export "memory") 1)
 
@@ -614,13 +614,13 @@ async fn test_guard_redirect_returns_302() {
           (i32.const 16) (i32.const 10)
           (i32.const 200) (i32.const 17)
         ))
-        (drop (call $http_listen (i32.const 3000)))
+        (drop (call $http_listen (i64.const 3000)))
       )
 
       (func (export "__route_handler_0") (result i32)
         (drop (call $res_redirect
           (i32.const 32) (i32.const 6)
-          (i32.const 302)
+          (i64.const 302)
         ))
         (i32.const 48)
       )
@@ -681,8 +681,8 @@ async fn test_guard_redirect_301_permanent() {
     let wat = r#"
     (module
       (import "env" "_http_route" (func $http_route (param i32 i32 i32 i32 i32 i32) (result i32)))
-      (import "env" "_http_listen" (func $http_listen (param i32) (result i32)))
-      (import "env" "_res_redirect" (func $res_redirect (param i32 i32 i32) (result i32)))
+      (import "env" "_http_listen" (func $http_listen (param i64) (result i32))) ;; Updated: convergence decision 2.9
+      (import "env" "_res_redirect" (func $res_redirect (param i32 i32 i64) (result i32)))
 
       (memory (export "memory") 1)
 
@@ -698,13 +698,13 @@ async fn test_guard_redirect_301_permanent() {
           (i32.const 16) (i32.const 9)
           (i32.const 200) (i32.const 17)
         ))
-        (drop (call $http_listen (i32.const 3000)))
+        (drop (call $http_listen (i64.const 3000)))
       )
 
       (func (export "__route_handler_0") (result i32)
         (drop (call $res_redirect
           (i32.const 32) (i32.const 13)
-          (i32.const 301)
+          (i64.const 301)
         ))
         (i32.const 48)
       )
@@ -768,7 +768,7 @@ async fn test_page_returns_html_content_type() {
     let wat = r#"
     (module
       (import "env" "_http_route" (func $http_route (param i32 i32 i32 i32 i32 i32) (result i32)))
-      (import "env" "_http_listen" (func $http_listen (param i32) (result i32)))
+      (import "env" "_http_listen" (func $http_listen (param i64) (result i32))) ;; Updated: convergence decision 2.9
 
       (memory (export "memory") 1)
 
@@ -783,7 +783,7 @@ async fn test_page_returns_html_content_type() {
           (i32.const 16) (i32.const 5)
           (i32.const 200) (i32.const 17)
         ))
-        (drop (call $http_listen (i32.const 3000)))
+        (drop (call $http_listen (i64.const 3000)))
       )
 
       (func (export "__route_handler_0") (result i32)
@@ -846,7 +846,7 @@ async fn test_static_page_no_companion() {
     let wat = r#"
     (module
       (import "env" "_http_route" (func $http_route (param i32 i32 i32 i32 i32 i32) (result i32)))
-      (import "env" "_http_listen" (func $http_listen (param i32) (result i32)))
+      (import "env" "_http_listen" (func $http_listen (param i64) (result i32))) ;; Updated: convergence decision 2.9
 
       (memory (export "memory") 1)
 
@@ -861,7 +861,7 @@ async fn test_static_page_no_companion() {
           (i32.const 16) (i32.const 6)
           (i32.const 200) (i32.const 17)
         ))
-        (drop (call $http_listen (i32.const 3000)))
+        (drop (call $http_listen (i64.const 3000)))
       )
 
       (func (export "__route_handler_0") (result i32)

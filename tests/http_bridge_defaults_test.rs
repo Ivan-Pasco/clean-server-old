@@ -216,7 +216,8 @@ async fn http_get_returns_the_null_pointer_when_no_response_arrives() {
   (import "env" "http_delete" (func $delete (param i32 i32) (result i32)))
   (import "env" "http_head" (func $head (param i32 i32) (result i32)))
   (import "env" "http_post" (func $post (param i32 i32 i32 i32) (result i32)))
-  (import "env" "http_get_response_code" (func $code (result i32)))
+  ;; Updated: convergence decision 2.9 — the status code is an integer (i64)
+  (import "env" "http_get_response_code" (func $code (result i64)))
   (memory (export "memory") 4)
   (global (export "__heap_ptr") (mut i32) (i32.const 4096))
   (data (i32.const 16) "http://127.0.0.1:1/x")
@@ -226,7 +227,7 @@ async fn http_get_returns_the_null_pointer_when_no_response_arrives() {
   (func (export "head") (result i32) (call $head (i32.const 16) (i32.const 20)))
   (func (export "post") (result i32)
     (call $post (i32.const 16) (i32.const 20) (i32.const 64) (i32.const 2)))
-  (func (export "code") (result i32) (call $code)))
+  (func (export "code") (result i64) (call $code)))
 "#;
     let engine = wasmtime::Engine::default();
     let linker = create_linker(&engine).expect("linker");
@@ -244,7 +245,7 @@ async fn http_get_returns_the_null_pointer_when_no_response_arrives() {
         );
     }
     let code = instance
-        .get_typed_func::<(), i32>(&mut store, "code")
+        .get_typed_func::<(), i64>(&mut store, "code")
         .unwrap();
     assert_eq!(code.call(&mut store, ()).unwrap(), 0);
 }
