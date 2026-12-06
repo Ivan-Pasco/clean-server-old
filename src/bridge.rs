@@ -3231,8 +3231,13 @@ fn register_ui_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
             })
         };
 
-        // Extract <page layout="..."> wrapper if present
-        let (page_content, layout_name) = extract_page_layout(&template);
+        // Read the <page> configuration element (layout, cache) if present
+        let PageElement {
+            content: page_content,
+            layout: layout_name,
+            cache,
+        } = extract_page_element(&template);
+        let mut problems = Vec::new();
 
         // Evaluate server-side directives FIRST so that cl-iterate sees
         // the raw `{items}` collection in `data` (a top-level substitute
@@ -3240,10 +3245,13 @@ fn register_ui_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
         // body with a scoped data context where the iteration variable
         // is bound; remaining top-level `{var}` placeholders are then
         // resolved by the substitute pass below.
-        let with_directives = process_directives(&page_content, &data);
+        let with_directives = process_directives_checked(&page_content, &data, &mut problems);
 
         // Substitute remaining top-level template variables ({key} format)
-        let substituted = substitute_template(&with_directives, &data);
+        let substituted = substitute_template_checked(&with_directives, &data, &mut problems);
+        for problem in &problems {
+            log_template_problem_once(&path_str, problem);
+        }
 
         // Expand registered custom component tags to their server-side HTML
         let component_map = {
@@ -3317,6 +3325,14 @@ fn register_ui_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
             "Content-Type".to_string(),
             "text/html; charset=utf-8".to_string(),
         );
+        if let Some(cache) = cache {
+            match cache_control_value(&cache) {
+                Ok(value) => caller
+                    .data_mut()
+                    .add_header("Cache-Control".to_string(), value),
+                Err(message) => error!("_ui_render_page: {}: {}", path_str, message),
+            }
+        }
         write_string_to_caller(&mut caller, &rendered)
     });
 
@@ -3386,13 +3402,95 @@ fn register_ui_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
 
 /// Replace `{key}` tokens in `template` with values from `data` per the
 /// `_ui_render_page` spec (`HOST_BRIDGE.md` §UI templates). Dotted paths
-/// (`{user.name}`) are looked up against the JSON `data`. Missing paths
-/// produce an empty string. `{key}` values are HTML-escaped (UI-P006);
+/// (`{user.name}`) are looked up against the JSON `data`. A missing path
+/// renders as an empty string and is reported (`TemplateProblem::UnknownName`);
+/// a body that is not a name or field path is kept as written and reported
+/// (`TemplateProblem::NotANameOrPath`). `{key}` values are HTML-escaped (UI-P006);
 /// `{!key}` inserts the value as it is (UI-P007).
 /// To emit a literal brace in output, escape with
 /// `{{` (renders as `{`) or `}}` (renders as `}`). Malformed placeholders
 /// (empty key, newline inside braces) are preserved as literals.
+#[cfg(test)]
 fn substitute_template(template: &str, data: &serde_json::Value) -> String {
+    substitute_template_checked(template, data, &mut Vec::new())
+}
+
+/// A placeholder problem found while filling a page template. Placeholders
+/// hold a name or a field path only (decision UI-32, batch 1 rule 2.5); an
+/// unknown name is an error, never silent empty text. The page renderer logs
+/// every problem with the page path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TemplateProblem {
+    /// `{count + 1}`, `{x.toUpperCase()}`: not a name or field path. The text
+    /// is kept as written.
+    NotANameOrPath(String),
+    /// A name or field path the page data does not have. Renders as nothing.
+    UnknownName(String),
+}
+
+impl TemplateProblem {
+    fn message(&self) -> String {
+        match self {
+            TemplateProblem::NotANameOrPath(body) => format!(
+                concat!(
+                    "placeholder {{{}}} is not a name or field path; a page placeholder holds ",
+                    "only a name or a field path (prepare computed values in the companion ",
+                    "load()). Write {{{{ and }}}} for literal braces"
+                ),
+                body
+            ),
+            TemplateProblem::UnknownName(name) => format!(
+                "placeholder {{{}}} names a value the page data does not have",
+                name
+            ),
+        }
+    }
+}
+
+/// Log a page template problem as an error, once per page and problem for
+/// the life of the server process (the same template is read on every
+/// request).
+fn log_template_problem_once(page: &str, problem: &TemplateProblem) {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let line = format!("{}: {}", page, problem.message());
+    let first = SEEN
+        .get_or_init(Default::default)
+        .lock()
+        .map(|mut seen| seen.insert(line.clone()))
+        .unwrap_or(true);
+    if first {
+        error!("_ui_render_page: {}", line);
+    }
+}
+
+fn push_problem(problems: &mut Vec<TemplateProblem>, problem: TemplateProblem) {
+    if !problems.contains(&problem) {
+        problems.push(problem);
+    }
+}
+
+/// `name` or `name.field.0.other`: the first segment is a name (letter or `_`
+/// first, then letters, digits, `_`), later segments are names or list
+/// indexes.
+fn is_name_or_path(text: &str) -> bool {
+    text.split('.').enumerate().all(|(i, seg)| {
+        let mut chars = seg.chars();
+        match chars.next() {
+            Some(c) if c.is_ascii_alphabetic() || c == '_' => {
+                chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+            }
+            Some(c) if i > 0 && c.is_ascii_digit() => chars.all(|c| c.is_ascii_digit()),
+            _ => false,
+        }
+    })
+}
+
+fn substitute_template_checked(
+    template: &str,
+    data: &serde_json::Value,
+    problems: &mut Vec<TemplateProblem>,
+) -> String {
     // `{`, `}`, `\n`, `\r` are all ASCII, so byte-level scanning at char
     // boundaries is safe inside a `&str`: every ASCII byte is its own char.
     let bytes = template.as_bytes();
@@ -3438,9 +3536,19 @@ fn substitute_template(template: &str, data: &serde_json::Value) -> String {
                 i = j + 1;
                 continue;
             }
-            let replacement = lookup_path(data, key)
-                .map(json_value_to_string)
-                .unwrap_or_default();
+            if !is_name_or_path(key) {
+                push_problem(problems, TemplateProblem::NotANameOrPath(key.to_string()));
+                result.push_str(&template[i..=j]);
+                i = j + 1;
+                continue;
+            }
+            let replacement = match lookup_path(data, key) {
+                Some(value) => json_value_to_string(value),
+                None => {
+                    push_problem(problems, TemplateProblem::UnknownName(key.to_string()));
+                    String::new()
+                }
+            };
             if raw {
                 result.push_str(&replacement);
             } else {
@@ -3940,38 +4048,169 @@ fn extract_attr_value_from_tag(tag: &str, attr: &str) -> Option<String> {
     Some(tag[val_start..val_end].to_string())
 }
 
-/// Extract `<page layout="name">...</page>` wrapper.
-/// Returns (inner_content, Some(layout_name)) or (full_html, None).
-fn extract_page_layout(html: &str) -> (String, Option<String>) {
-    const PAGE_TAG: &str = "<page";
-    let Some(tag_start) = html.find(PAGE_TAG) else {
-        return (html.to_string(), None);
-    };
-
-    let after_tag = &html[tag_start + PAGE_TAG.len()..];
-
-    let layout = after_tag.find(" layout=\"").map(|attr_pos| {
-        let val_start = attr_pos + " layout=\"".len();
-        let val_end = after_tag[val_start..].find('"').unwrap_or(0);
-        after_tag[val_start..val_start + val_end].to_string()
-    });
-
-    let open_end = html[tag_start..]
-        .find('>')
-        .map(|p| tag_start + p + 1)
-        .unwrap_or(tag_start);
-
-    let close_tag = "</page>";
-    let inner_end = html[open_end..]
-        .find(close_tag)
-        .map(|p| open_end + p)
-        .unwrap_or(html.len());
-    let inner = html[open_end..inner_end].trim().to_string();
-
-    (inner, layout)
+/// The `<page>` configuration element of a page template and the content
+/// to render.
+#[derive(Debug)]
+struct PageElement {
+    content: String,
+    layout: Option<String>,
+    cache: Option<String>,
 }
 
-/// Load a layout file and inject `content` into its `<slot>`.
+/// Read the `<page>` element of a page template. Both forms are accepted:
+/// an empty element (`<page layout="main"></page>` or `<page layout="main" />`)
+/// followed by the content (gap UI-15), and the content written inside
+/// `<page …>…</page>`.
+fn extract_page_element(html: &str) -> PageElement {
+    let tag_start = html.match_indices("<page").map(|(i, _)| i).find(|&i| {
+        matches!(
+            html.as_bytes().get(i + "<page".len()),
+            Some(b' ' | b'>' | b'/' | b'\n' | b'\r' | b'\t')
+        )
+    });
+    let Some(tag_start) = tag_start else {
+        return PageElement {
+            content: html.to_string(),
+            layout: None,
+            cache: None,
+        };
+    };
+    let Some(open_end) = html[tag_start..].find('>').map(|p| tag_start + p + 1) else {
+        return PageElement {
+            content: html.to_string(),
+            layout: None,
+            cache: None,
+        };
+    };
+    let open_tag = &html[tag_start..open_end];
+    let layout = extract_attr_value_from_tag(open_tag, "layout");
+    let cache = extract_attr_value_from_tag(open_tag, "cache");
+
+    const CLOSE_TAG: &str = "</page>";
+    let before = &html[..tag_start];
+    let content = if open_tag.ends_with("/>") {
+        format!("{}{}", before, &html[open_end..])
+    } else {
+        match html[open_end..].find(CLOSE_TAG).map(|p| open_end + p) {
+            Some(inner_end) if html[open_end..inner_end].trim().is_empty() => {
+                format!("{}{}", before, &html[inner_end + CLOSE_TAG.len()..])
+            }
+            Some(inner_end) => html[open_end..inner_end].to_string(),
+            None => html[open_end..].to_string(),
+        }
+    };
+
+    PageElement {
+        content: content.trim().to_string(),
+        layout,
+        cache,
+    }
+}
+
+/// `Cache-Control` value for `<page cache="…">` (frame-ui-semantics UI-D004):
+/// a count with a unit `s`, `m`, `h` or `d` gives `max-age=<seconds>`;
+/// `no-store` disables caching.
+fn cache_control_value(cache: &str) -> Result<String, String> {
+    let cache = cache.trim();
+    if cache == "no-store" {
+        return Ok("no-store".to_string());
+    }
+    let unit_seconds = match cache.chars().last() {
+        Some('s') => 1u64,
+        Some('m') => 60,
+        Some('h') => 3600,
+        Some('d') => 86_400,
+        _ => 0,
+    };
+    let count = &cache[..cache.len().saturating_sub(1)];
+    match count.parse::<u64>() {
+        Ok(n) if unit_seconds > 0 && !count.starts_with('+') => {
+            Ok(format!("max-age={}", n.saturating_mul(unit_seconds)))
+        }
+        _ => Err(format!(
+            "<page cache=\"{}\">: expected a count with a unit s, m, h or d (\"1h\") or \"no-store\"",
+            cache
+        )),
+    }
+}
+
+/// Take the page's named slot blocks (`<slot name="x">…</slot>`) out of
+/// `content`. Returns the content left (it fills the unnamed slot) and the
+/// named blocks.
+fn take_named_slot_blocks(content: &str) -> (String, Vec<(String, String)>) {
+    const CLOSE: &str = "</slot>";
+    let mut rest = String::with_capacity(content.len());
+    let mut blocks = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = content[pos..].find("<slot") {
+        let start = pos + rel;
+        let Some(open_end) = content[start..].find('>').map(|p| start + p + 1) else {
+            break;
+        };
+        let open_tag = &content[start..open_end];
+        let name = extract_attr_value_from_tag(open_tag, "name");
+        let close = content[open_end..].find(CLOSE).map(|p| open_end + p);
+        match (name, close) {
+            (Some(name), Some(close)) if !open_tag.ends_with("/>") => {
+                rest.push_str(&content[pos..start]);
+                blocks.push((name, content[open_end..close].trim().to_string()));
+                pos = close + CLOSE.len();
+            }
+            _ => {
+                rest.push_str(&content[pos..open_end]);
+                pos = open_end;
+            }
+        }
+    }
+    rest.push_str(&content[pos..]);
+    (rest.trim().to_string(), blocks)
+}
+
+/// Fill a layout: each named slot (`<slot name="x"></slot>`, `<slot name="x" />`)
+/// takes the page's block of that name, or keeps its own fallback content;
+/// the unnamed slot (`<slot></slot>`, `<slot />`, `<slot/>`) takes the rest.
+fn fill_layout(layout_html: &str, content: &str) -> String {
+    const CLOSE: &str = "</slot>";
+    let (main_content, blocks) = take_named_slot_blocks(content);
+    let mut out = String::with_capacity(layout_html.len() + content.len());
+    let mut pos = 0;
+    while let Some(rel) = layout_html[pos..].find("<slot") {
+        let start = pos + rel;
+        let Some(open_end) = layout_html[start..].find('>').map(|p| start + p + 1) else {
+            break;
+        };
+        let open_tag = &layout_html[start..open_end];
+        if !matches!(
+            layout_html.as_bytes().get(start + "<slot".len()),
+            Some(b' ' | b'>' | b'/' | b'\n' | b'\r' | b'\t')
+        ) {
+            out.push_str(&layout_html[pos..open_end]);
+            pos = open_end;
+            continue;
+        }
+        out.push_str(&layout_html[pos..start]);
+        let (fallback, end) = if open_tag.ends_with("/>") {
+            ("", open_end)
+        } else {
+            match layout_html[open_end..].find(CLOSE).map(|p| open_end + p) {
+                Some(close) => (&layout_html[open_end..close], close + CLOSE.len()),
+                None => ("", open_end),
+            }
+        };
+        match extract_attr_value_from_tag(open_tag, "name") {
+            Some(name) => match blocks.iter().find(|(n, _)| *n == name) {
+                Some((_, block)) => out.push_str(block),
+                None => out.push_str(fallback),
+            },
+            None => out.push_str(&main_content),
+        }
+        pos = end;
+    }
+    out.push_str(&layout_html[pos..]);
+    out
+}
+
+/// Load a layout file and fill its slots with `content`.
 fn apply_layout(content: &str, layout_name: &str, cwd: &std::path::Path) -> String {
     let candidates = [
         cwd.join(format!("app/ui/web/layouts/{}.html", layout_name)),
@@ -3983,10 +4222,7 @@ fn apply_layout(content: &str, layout_name: &str, cwd: &std::path::Path) -> Stri
 
     for path in &candidates {
         if let Ok(layout_html) = std::fs::read_to_string(path) {
-            return layout_html
-                .replace("<slot />", content)
-                .replace("<slot/>", content)
-                .replace("<slot></slot>", content);
+            return fill_layout(&layout_html, content);
         }
     }
 
@@ -3998,8 +4234,17 @@ fn apply_layout(content: &str, layout_name: &str, cwd: &std::path::Path) -> Stri
 }
 
 /// Evaluate server-side directives: cl-iterate, cl-if/cl-else, cl-show.
+#[cfg(test)]
 fn process_directives(html: &str, data: &serde_json::Value) -> String {
-    let mut result = process_iterate_directive(html, data);
+    process_directives_checked(html, data, &mut Vec::new())
+}
+
+fn process_directives_checked(
+    html: &str,
+    data: &serde_json::Value,
+    problems: &mut Vec<TemplateProblem>,
+) -> String {
+    let mut result = process_iterate_directive_checked(html, data, problems);
     result = process_if_directive(&result, data);
     result = process_show_directive(&result, data);
     result
@@ -4083,7 +4328,32 @@ fn find_element_end(html: &str, tag_start: usize, tag_name: &str) -> Option<usiz
 /// is stripped from the rendered output. Inside the body, `{item}` and
 /// `{item.field}` resolve against the current iteration value via a scoped
 /// data context that overlays the iteration variable on top of `data`.
+#[cfg(test)]
 fn process_iterate_directive(html: &str, data: &serde_json::Value) -> String {
+    process_iterate_directive_checked(html, data, &mut Vec::new())
+}
+
+/// Parse a `cl-iterate` value: `item in path` or `item, index in path`.
+/// Returns (item name, optional index name, list path).
+fn parse_iterate_value(value: &str) -> Option<(&str, Option<&str>, &str)> {
+    let (vars, path) = value.split_once(" in ")?;
+    let path = path.trim();
+    let (item, index) = match vars.split_once(',') {
+        Some((item, index)) => (item.trim(), Some(index.trim())),
+        None => (vars.trim(), None),
+    };
+    let is_name = |n: &str| !n.contains('.') && is_name_or_path(n);
+    if !is_name(item) || index.is_some_and(|i| !is_name(i)) || !is_name_or_path(path) {
+        return None;
+    }
+    Some((item, index, path))
+}
+
+fn process_iterate_directive_checked(
+    html: &str,
+    data: &serde_json::Value,
+    problems: &mut Vec<TemplateProblem>,
+) -> String {
     const MARKER: &str = " cl-iterate=\"";
     let mut result = html.to_string();
 
@@ -4103,13 +4373,14 @@ fn process_iterate_directive(html: &str, data: &serde_json::Value) -> String {
         let attr_value = result[val_start..val_end].to_string();
         let attr_full = format!(" cl-iterate=\"{}\"", attr_value);
 
-        // Parse "item in array_path"
-        let parts: Vec<&str> = attr_value.splitn(3, ' ').collect();
-        if parts.len() != 3 || parts[1] != "in" {
+        // Parse "item in array_path" or "item, index in array_path"
+        let Some((item_var, index_var, array_path)) = parse_iterate_value(&attr_value) else {
+            error!(
+                "cl-iterate=\"{}\": expected `item in list` or `item, index in list`",
+                attr_value
+            );
             break;
-        }
-        let item_var = parts[0];
-        let array_path = parts[2];
+        };
 
         // Find element bounds
         let element_end = match find_element_end(&result, tag_start, &tag_name) {
@@ -4140,19 +4411,23 @@ fn process_iterate_directive(html: &str, data: &serde_json::Value) -> String {
         // is bound under `item_var`. For object items, every field is also
         // bound under `item_var.field` via the lookup_path dot-walk.
         let mut expanded = String::new();
-        for item in &items {
+        for (position, item) in items.iter().enumerate() {
             let mut scope = match data {
                 serde_json::Value::Object(map) => map.clone(),
                 _ => serde_json::Map::new(),
             };
             scope.insert(item_var.to_string(), item.clone());
+            if let Some(index_var) = index_var {
+                scope.insert(index_var.to_string(), serde_json::Value::from(position));
+            }
             let scoped = serde_json::Value::Object(scope);
 
             // Recursively process nested directives in the body, then run
             // the placeholder substitution. The recursion lets `cl-iterate`
             // nest inside another `cl-iterate` (e.g. matrix rows).
-            let body_with_directives = process_directives(&inner, &scoped);
-            let body_substituted = substitute_template(&body_with_directives, &scoped);
+            let body_with_directives = process_directives_checked(&inner, &scoped, problems);
+            let body_substituted =
+                substitute_template_checked(&body_with_directives, &scoped, problems);
 
             // The body is already filled, but every caller runs one more
             // substitution pass over this output. Re-escape its braces so
@@ -7573,5 +7848,154 @@ mod tests {
             result,
             "<h1>hi</h1>\n<ul>\n  <li>apple</li><li>banana</li>\n</ul>"
         );
+    }
+
+    // --- Page element, layouts and caching (clean-server #30, #31, #32) ---
+
+    #[test]
+    fn empty_page_element_is_configuration_and_content_follows() {
+        // Gap UI-15 (decided New): `<page layout="main"></page>` then content.
+        let page = extract_page_element("<page layout=\"main\"></page>\n<h1>About</h1>\n");
+        assert_eq!(page.layout.as_deref(), Some("main"));
+        assert_eq!(page.content, "<h1>About</h1>");
+        let page = extract_page_element("<page layout=\"main\" />\n<h1>About</h1>");
+        assert_eq!(page.layout.as_deref(), Some("main"));
+        assert_eq!(page.content, "<h1>About</h1>");
+    }
+
+    #[test]
+    fn page_element_wrapping_content_still_works() {
+        let page =
+            extract_page_element("<page layout=\"main\" cache=\"1h\">\n<h1>About</h1>\n</page>");
+        assert_eq!(page.layout.as_deref(), Some("main"));
+        assert_eq!(page.cache.as_deref(), Some("1h"));
+        assert_eq!(page.content, "<h1>About</h1>");
+        let page = extract_page_element("<h1>No page element</h1>");
+        assert_eq!(page.layout, None);
+        assert_eq!(page.content, "<h1>No page element</h1>");
+    }
+
+    #[test]
+    fn page_cache_attribute_maps_to_cache_control() {
+        // frame-ui-semantics UI-D004 / gap UI-18.
+        assert_eq!(cache_control_value("1h").unwrap(), "max-age=3600");
+        assert_eq!(cache_control_value("30m").unwrap(), "max-age=1800");
+        assert_eq!(cache_control_value("45s").unwrap(), "max-age=45");
+        assert_eq!(cache_control_value("2d").unwrap(), "max-age=172800");
+        assert_eq!(cache_control_value("no-store").unwrap(), "no-store");
+        assert!(cache_control_value("soon").is_err());
+        assert!(cache_control_value("h").is_err());
+        assert!(cache_control_value("").is_err());
+    }
+
+    #[test]
+    fn named_layout_slots_are_filled_from_page_slot_blocks() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_layout(
+            tmp.path(),
+            "app/ui/web/layouts/dashboard.html",
+            "<aside><slot name=\"sidebar\"></slot></aside><main><slot></slot></main>",
+        );
+        let out = apply_layout(
+            "<slot name=\"sidebar\">\n    <nav>side</nav>\n</slot>\n<h1>Dashboard</h1>",
+            "dashboard",
+            tmp.path(),
+        );
+        assert_eq!(
+            out,
+            "<aside><nav>side</nav></aside><main><h1>Dashboard</h1></main>"
+        );
+    }
+
+    #[test]
+    fn unfilled_named_slot_keeps_layout_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_layout(
+            tmp.path(),
+            "app/ui/web/layouts/main.html",
+            "<header><slot name=\"title\">Site</slot></header><nav><slot name=\"nav\" /></nav><main><slot/></main>",
+        );
+        let out = apply_layout("<p>body</p>", "main", tmp.path());
+        assert_eq!(
+            out,
+            "<header>Site</header><nav></nav><main><p>body</p></main>"
+        );
+    }
+
+    // --- cl-iterate with an index (clean-server #33) ---
+
+    #[test]
+    fn iterate_with_index_binds_item_and_index() {
+        let data = serde_json::json!({"items": ["a", "b"]});
+        assert_eq!(
+            render_for_test(
+                r#"<li cl-iterate="item, index in items">{index}:{item}</li>"#,
+                &data
+            ),
+            "<li>0:a</li><li>1:b</li>"
+        );
+        assert_eq!(
+            render_for_test(r#"<li cl-iterate="item,i in items">{i}{item}</li>"#, &data),
+            "<li>0a</li><li>1b</li>"
+        );
+    }
+
+    // --- Placeholder rule (decision UI-32 / batch 1 2.5, clean-server #34) ---
+
+    fn problems_for(template: &str, data: &serde_json::Value) -> (String, Vec<TemplateProblem>) {
+        let mut problems = Vec::new();
+        let with_directives = process_directives_checked(template, data, &mut problems);
+        let out = substitute_template_checked(&with_directives, data, &mut problems);
+        (out, problems)
+    }
+
+    #[test]
+    fn placeholder_with_expression_is_reported_and_kept_as_written() {
+        let data = serde_json::json!({"count": 2, "x": "hi"});
+        let (out, problems) = problems_for("<p>{count + 1}</p><p>{x.toUpperCase()}</p>", &data);
+        assert_eq!(out, "<p>{count + 1}</p><p>{x.toUpperCase()}</p>");
+        assert_eq!(
+            problems,
+            vec![
+                TemplateProblem::NotANameOrPath("count + 1".to_string()),
+                TemplateProblem::NotANameOrPath("x.toUpperCase()".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn unknown_placeholder_name_is_reported() {
+        let data = serde_json::json!({"user": {"name": "Ada"}, "gone": null});
+        let (out, problems) = problems_for("{user.name}|{user.email}|{nope}|{gone}", &data);
+        assert_eq!(out, "Ada|||");
+        assert_eq!(
+            problems,
+            vec![
+                TemplateProblem::UnknownName("user.email".to_string()),
+                TemplateProblem::UnknownName("nope".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn unknown_name_inside_iterate_body_is_reported() {
+        let data = serde_json::json!({"items": [{"a": 1}]});
+        let (out, problems) =
+            problems_for(r#"<i cl-iterate="it in items">{it.a}{it.b}</i>"#, &data);
+        assert_eq!(out, "<i>1</i>");
+        assert_eq!(
+            problems,
+            vec![TemplateProblem::UnknownName("it.b".to_string())]
+        );
+    }
+
+    #[test]
+    fn valid_placeholders_report_nothing() {
+        let data = serde_json::json!({"items": [{"n": "x"}], "t": "T"});
+        let (_, problems) = problems_for(
+            r#"<h1>{ t }</h1>{!t}<i cl-iterate="it, k in items">{k}{it.n}{items.0.n}</i>{{literal}}"#,
+            &data,
+        );
+        assert!(problems.is_empty(), "{:?}", problems);
     }
 }

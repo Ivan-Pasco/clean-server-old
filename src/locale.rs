@@ -280,6 +280,28 @@ impl LocaleState {
         Some(safe)
     }
 
+    /// The locale whose catalog holds the plural forms used by `tc`: the
+    /// active locale (exact tag, then its primary language), then the default
+    /// and fallback locales — the first one that has any plural form of `key`.
+    fn plural_source_locale<'a>(&'a self, key: &str, locale: &'a str) -> Option<&'a str> {
+        let has_form = |loc: &str| {
+            self.translations.get(loc).is_some_and(|map| {
+                PLURAL_SUFFIXES
+                    .iter()
+                    .any(|suffix| map.contains_key(&format!("{}_{}", key, suffix)))
+            })
+        };
+        let primary = locale.split('-').next().unwrap_or(locale);
+        [
+            locale,
+            primary,
+            self.default_locale.as_str(),
+            self.fallback_locale.as_str(),
+        ]
+        .into_iter()
+        .find(|loc| has_form(loc))
+    }
+
     pub fn translate_count(
         &self,
         key: &str,
@@ -289,28 +311,34 @@ impl LocaleState {
     ) -> String {
         let merged = inject_count(params_json, count);
 
-        // Per CLDR spec: if count == 0 and a `{key}_zero` form exists, use it
-        // regardless of the locale's plural rules (most locales have no "zero" category
-        // in CLDR, but apps often define a zero form explicitly).
-        if count == 0 {
-            let zero_key = format!("{}_zero", key);
-            if self.lookup_raw(&zero_key, locale).is_some() {
-                return self.translate(&zero_key, locale, &merged);
-            }
-        }
+        // Decision LOC-08: the plural forms of a key come from ONE locale.
+        // The fallback locale is used only when the active locale has no form
+        // of the key at all, so a result never mixes languages.
+        let Some(source) = self.plural_source_locale(key, locale) else {
+            return key.to_owned();
+        };
+        let Some(map) = self.translations.get(source) else {
+            return key.to_owned();
+        };
 
-        let category = plural_category(count, locale, key, self);
-        let suffixed = format!("{}_{}", key, category);
-        if self.lookup_raw(&suffixed, locale).is_some() {
-            return self.translate(&suffixed, locale, &merged);
+        // `_zero` is an optional override for count 0 in any language.
+        if count == 0
+            && let Some(t) = map.get(&format!("{}_zero", key))
+        {
+            return interpolate(t, &merged);
         }
-        let other_key = format!("{}_other", key);
-        if self.lookup_raw(&other_key, locale).is_some() {
-            return self.translate(&other_key, locale, &merged);
+        let category = plural_category(count, source, key, self);
+        if let Some(t) = map.get(&format!("{}_{}", key, category)) {
+            return interpolate(t, &merged);
+        }
+        if let Some(t) = map.get(&format!("{}_other", key)) {
+            return interpolate(t, &merged);
         }
         key.to_owned()
     }
 }
+
+const PLURAL_SUFFIXES: [&str; 6] = ["zero", "one", "two", "few", "many", "other"];
 
 pub type SharedLocaleState = Arc<RwLock<LocaleState>>;
 
@@ -1407,6 +1435,66 @@ mod tests {
         assert_eq!(state.translate_count("users", 0, "en", "{}"), "No users");
         assert_eq!(state.translate_count("users", 1, "en", "{}"), "One user");
         assert_eq!(state.translate_count("users", 5, "en", "{}"), "5 users");
+    }
+
+    // Decision LOC-08 (clean-server #24): plural forms never mix locales.
+    // French has `_other` but no `_zero`; count 0 must use French `_other`,
+    // not the English `_zero`.
+    #[test]
+    fn test_translate_count_zero_stays_in_active_locale() {
+        let mut state = LocaleState::new("en");
+        state
+            .load_json(
+                "en",
+                r#"{"users_zero": "No users", "users_one": "One user", "users_other": "{count} users"}"#,
+            )
+            .unwrap();
+        state
+            .load_json(
+                "fr",
+                r#"{"users_one": "{count} utilisateur", "users_other": "{count} utilisateurs"}"#,
+            )
+            .unwrap();
+        assert_eq!(
+            state.translate_count("users", 0, "fr", "{}"),
+            "0 utilisateur"
+        );
+        assert_eq!(
+            state.translate_count("users", 5, "fr", "{}"),
+            "5 utilisateurs"
+        );
+        assert_eq!(
+            state.translate_count("users", 0, "fr-CA", "{}"),
+            "0 utilisateur"
+        );
+        // `_zero` overrides 0 in any language when the active locale has it.
+        state
+            .load_json(
+                "fr",
+                r#"{"users_zero": "Aucun utilisateur", "users_other": "{count} utilisateurs"}"#,
+            )
+            .unwrap();
+        assert_eq!(
+            state.translate_count("users", 0, "fr", "{}"),
+            "Aucun utilisateur"
+        );
+    }
+
+    // Decision LOC-08: when the active locale has no form of the key at all,
+    // the fallback locale supplies all forms, with its own plural rules.
+    #[test]
+    fn test_translate_count_whole_key_falls_back() {
+        let mut state = LocaleState::new("en");
+        state
+            .load_json(
+                "en",
+                r#"{"users_zero": "No users", "users_one": "One user", "users_other": "{count} users"}"#,
+            )
+            .unwrap();
+        state.load_json("fr", r#"{"title": "Titre"}"#).unwrap();
+        assert_eq!(state.translate_count("users", 0, "fr", "{}"), "No users");
+        assert_eq!(state.translate_count("users", 1, "fr", "{}"), "One user");
+        assert_eq!(state.translate_count("missing", 1, "fr", "{}"), "missing");
     }
 
     #[test]

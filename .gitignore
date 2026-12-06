@@ -37,6 +37,8 @@ Thumbs.db
 # Build artifacts
 *.wasm
 *.wat
+# The hand-written host bridge contract module is source, not a build artifact.
+!host-bridge/tests/spec_compliance.wat
 
 # Documentation build
 /book/

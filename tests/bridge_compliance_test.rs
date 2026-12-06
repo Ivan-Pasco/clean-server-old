@@ -67,7 +67,6 @@ struct RegistryMeta {
 struct FunctionEntry {
     name: String,
     layer: u32,
-    #[allow(dead_code)]
     category: String,
     module: String,
     params: Vec<String>,
@@ -437,4 +436,89 @@ fn test_full_bridge_compliance() {
         import_count,
         actual_import_count,
     );
+}
+
+/// `host-bridge/tests/spec_compliance.wat` is the hand-written contract
+/// module. Every console function in the registry — including `env.error`,
+/// which every compiled program imports (clean-server #11) — must appear in
+/// it with the registry signature, and the module must instantiate against
+/// the full server linker.
+#[test]
+fn spec_compliance_wat_covers_registry_console_functions() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let registry_path = manifest_dir.join("../foundation/spec/platform/function-registry.toml");
+    let registry: Registry =
+        toml::from_str(&std::fs::read_to_string(&registry_path).expect("read registry"))
+            .expect("parse registry");
+    let wat_path = manifest_dir.join("host-bridge/tests/spec_compliance.wat");
+    let wat = std::fs::read_to_string(&wat_path).expect("read spec_compliance.wat");
+
+    let engine = Engine::default();
+    let module = Module::new(&engine, &wat).expect("spec_compliance.wat parses");
+
+    let mut missing = Vec::new();
+    for func in registry.functions.iter().filter(|f| {
+        f.layer == 2
+            && f.module == "env"
+            && f.category == "console"
+            && (f.hosts.is_empty() || f.hosts.iter().any(|h| h == "server" || h == "all"))
+    }) {
+        let conv = convention_for(&func.hosts);
+        let want_params: Vec<wasmtime::ValType> = func
+            .params
+            .iter()
+            .flat_map(|t| expand_param_type(t, conv))
+            .map(val_type)
+            .collect();
+        let want_result: Vec<wasmtime::ValType> = expand_return_type(&func.returns, conv)
+            .map(val_type)
+            .into_iter()
+            .collect();
+        let found = module.imports().any(|imp| {
+            imp.module() == "env"
+                && imp.name() == func.name
+                && match imp.ty() {
+                    wasmtime::ExternType::Func(ft) => {
+                        same_types(ft.params(), &want_params)
+                            && same_types(ft.results(), &want_result)
+                    }
+                    _ => false,
+                }
+        });
+        if !found {
+            missing.push(func.name.clone());
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "spec_compliance.wat lacks registry console imports (or has the wrong signature): {:?}",
+        missing
+    );
+
+    let linker = create_linker(&engine).expect("server linker");
+    let mut store = make_store(&engine);
+    linker
+        .instantiate(&mut store, &module)
+        .expect("spec_compliance.wat instantiates against the full server linker");
+}
+
+fn val_type(t: &str) -> wasmtime::ValType {
+    match t {
+        "i32" => wasmtime::ValType::I32,
+        "i64" => wasmtime::ValType::I64,
+        "f64" => wasmtime::ValType::F64,
+        other => panic!("unexpected WASM type '{}'", other),
+    }
+}
+
+fn same_types(
+    got: impl ExactSizeIterator<Item = wasmtime::ValType>,
+    want: &[wasmtime::ValType],
+) -> bool {
+    let got: Vec<wasmtime::ValType> = got.collect();
+    got.len() == want.len()
+        && got
+            .iter()
+            .zip(want)
+            .all(|(a, b)| wasmtime::ValType::eq(a, b))
 }
