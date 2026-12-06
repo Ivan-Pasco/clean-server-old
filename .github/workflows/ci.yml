@@ -124,6 +124,11 @@ jobs:
           - wasm_alignment_test
           - startup_state_test
           - schedule_cron_bridge_test
+          - password_hash_bridge_test
+          - jobs_cancel_bridge_test
+          - jobs_worker_test
+          - storage_write_cap_test
+          - req_ip_bridge_test
     steps:
       - uses: actions/checkout@v4
 

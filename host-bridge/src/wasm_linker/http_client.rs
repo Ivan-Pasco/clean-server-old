@@ -114,6 +114,74 @@ fn store_last_response(result: &serde_json::Value) {
     });
 }
 
+/// What a request function hands back from a response.
+#[derive(Clone, Copy)]
+enum ResponsePart {
+    /// The response body (GET, POST, ...).
+    Body,
+    /// The response headers as a JSON object (HEAD, OPTIONS).
+    Headers,
+}
+
+/// The failure result of every `http_*` request function: the null string
+/// pointer. It is returned when no response arrived (refused connection,
+/// DNS failure, timeout, invalid URL, too many redirects); an HTTP error
+/// status (404, 500, ...) is a response and returns its body. Address 0
+/// reads as `""`, and the compiler checks the call's result for 0 to raise
+/// the failure that `onError` handles (HOST_BRIDGE.md § HTTP Client,
+/// decision ERR-13).
+pub const HTTP_FAILURE: i32 = 0;
+
+/// Turn a bridge reply into the function's result: the requested part of
+/// the response, or `HTTP_FAILURE` (logged) when the request failed.
+fn respond<S: WasmStateCore>(
+    caller: &mut Caller<'_, S>,
+    function: &str,
+    result: anyhow::Result<serde_json::Value>,
+    part: ResponsePart,
+) -> i32 {
+    match result {
+        Ok(v) if v.get("ok").and_then(|ok| ok.as_bool()) == Some(true) => {
+            store_last_response(&v);
+            let data = v.get("data");
+            let text = match part {
+                ResponsePart::Body => data
+                    .and_then(|d| d.get("body"))
+                    .and_then(|b| b.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                ResponsePart::Headers => data
+                    .and_then(|d| d.get("headers"))
+                    .map(|h| h.to_string())
+                    .unwrap_or_else(|| "{}".to_string()),
+            };
+            write_string_to_caller(caller, &text)
+        }
+        Ok(v) => {
+            clear_last_response();
+            error!(
+                "{}: request failed: {}",
+                function,
+                v.pointer("/err/message")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("no response")
+            );
+            HTTP_FAILURE
+        }
+        Err(e) => {
+            clear_last_response();
+            error!("{}: request failed: {}", function, e);
+            HTTP_FAILURE
+        }
+    }
+}
+
+/// Forget the previous response after a failed request, so
+/// `http_get_response_code` reads 0 rather than an older status.
+fn clear_last_response() {
+    HTTP_LAST_RESPONSE.with(|last| *last.borrow_mut() = HttpLastResponse::default());
+}
+
 /// Register all HTTP client functions with the linker
 pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeResult<()> {
     // =========================================
@@ -148,20 +216,7 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
                 })
             });
 
-            match result {
-                Ok(v) => {
-                    store_last_response(&v);
-                    let body = v.get("data")
-                        .and_then(|d| d.get("body"))
-                        .and_then(|b| b.as_str())
-                        .unwrap_or("");
-                    write_string_to_caller(&mut caller, body)
-                }
-                Err(e) => {
-                    error!("http_get: Request failed: {}", e);
-                    write_string_to_caller(&mut caller, "")
-                }
-            }
+            respond(&mut caller, "http_get", result, ResponsePart::Body)
         },
     )?;
 
@@ -201,20 +256,7 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
                 })
             });
 
-            match result {
-                Ok(v) => {
-                    store_last_response(&v);
-                    let resp_body = v.get("data")
-                        .and_then(|d| d.get("body"))
-                        .and_then(|b| b.as_str())
-                        .unwrap_or("");
-                    write_string_to_caller(&mut caller, resp_body)
-                }
-                Err(e) => {
-                    error!("http_post: Request failed: {}", e);
-                    write_string_to_caller(&mut caller, "")
-                }
-            }
+            respond(&mut caller, "http_post", result, ResponsePart::Body)
         },
     )?;
 
@@ -254,20 +296,7 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
                 })
             });
 
-            match result {
-                Ok(v) => {
-                    store_last_response(&v);
-                    let resp_body = v.get("data")
-                        .and_then(|d| d.get("body"))
-                        .and_then(|b| b.as_str())
-                        .unwrap_or("");
-                    write_string_to_caller(&mut caller, resp_body)
-                }
-                Err(e) => {
-                    error!("http_put: Request failed: {}", e);
-                    write_string_to_caller(&mut caller, "")
-                }
-            }
+            respond(&mut caller, "http_put", result, ResponsePart::Body)
         },
     )?;
 
@@ -307,20 +336,7 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
                 })
             });
 
-            match result {
-                Ok(v) => {
-                    store_last_response(&v);
-                    let resp_body = v.get("data")
-                        .and_then(|d| d.get("body"))
-                        .and_then(|b| b.as_str())
-                        .unwrap_or("");
-                    write_string_to_caller(&mut caller, resp_body)
-                }
-                Err(e) => {
-                    error!("http_patch: Request failed: {}", e);
-                    write_string_to_caller(&mut caller, "")
-                }
-            }
+            respond(&mut caller, "http_patch", result, ResponsePart::Body)
         },
     )?;
 
@@ -353,20 +369,7 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
                 })
             });
 
-            match result {
-                Ok(v) => {
-                    store_last_response(&v);
-                    let resp_body = v.get("data")
-                        .and_then(|d| d.get("body"))
-                        .and_then(|b| b.as_str())
-                        .unwrap_or("");
-                    write_string_to_caller(&mut caller, resp_body)
-                }
-                Err(e) => {
-                    error!("http_delete: Request failed: {}", e);
-                    write_string_to_caller(&mut caller, "")
-                }
-            }
+            respond(&mut caller, "http_delete", result, ResponsePart::Body)
         },
     )?;
 
@@ -399,21 +402,7 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
                 })
             });
 
-            match result {
-                Ok(v) => {
-                    store_last_response(&v);
-                    // Return headers as JSON since HEAD responses have no body
-                    let resp_headers = v.get("data")
-                        .and_then(|d| d.get("headers"))
-                        .map(|h| h.to_string())
-                        .unwrap_or_else(|| "{}".to_string());
-                    write_string_to_caller(&mut caller, &resp_headers)
-                }
-                Err(e) => {
-                    error!("http_head: Request failed: {}", e);
-                    write_string_to_caller(&mut caller, "{}")
-                }
-            }
+            respond(&mut caller, "http_head", result, ResponsePart::Headers)
         },
     )?;
 
@@ -446,20 +435,7 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
                 })
             });
 
-            match result {
-                Ok(v) => {
-                    store_last_response(&v);
-                    let resp_headers = v.get("data")
-                        .and_then(|d| d.get("headers"))
-                        .map(|h| h.to_string())
-                        .unwrap_or_else(|| "{}".to_string());
-                    write_string_to_caller(&mut caller, &resp_headers)
-                }
-                Err(e) => {
-                    error!("http_options: Request failed: {}", e);
-                    write_string_to_caller(&mut caller, "{}")
-                }
-            }
+            respond(&mut caller, "http_options", result, ResponsePart::Headers)
         },
     )?;
 
@@ -511,21 +487,7 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
                 })
             });
 
-            match result {
-                Ok(v) => {
-                    store_last_response(&v);
-                    let resp_body = v
-                        .get("data")
-                        .and_then(|d| d.get("body"))
-                        .and_then(|b| b.as_str())
-                        .unwrap_or("");
-                    write_string_to_caller(&mut caller, resp_body)
-                }
-                Err(e) => {
-                    error!("http_post_json: Request failed: {}", e);
-                    write_string_to_caller(&mut caller, "")
-                }
-            }
+            respond(&mut caller, "http_post_json", result, ResponsePart::Body)
         },
     )?;
 
@@ -767,20 +729,7 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
                 })
             });
 
-            match result {
-                Ok(v) => {
-                    store_last_response(&v);
-                    let body = v.get("data")
-                        .and_then(|d| d.get("body"))
-                        .and_then(|b| b.as_str())
-                        .unwrap_or("");
-                    write_string_to_caller(&mut caller, body)
-                }
-                Err(e) => {
-                    error!("http_get_with_headers: Request failed: {}", e);
-                    write_string_to_caller(&mut caller, "")
-                }
-            }
+            respond(&mut caller, "http_get_with_headers", result, ResponsePart::Body)
         },
     )?;
 
@@ -819,20 +768,7 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
                 })
             });
 
-            match result {
-                Ok(v) => {
-                    store_last_response(&v);
-                    let resp_body = v.get("data")
-                        .and_then(|d| d.get("body"))
-                        .and_then(|b| b.as_str())
-                        .unwrap_or("");
-                    write_string_to_caller(&mut caller, resp_body)
-                }
-                Err(e) => {
-                    error!("http_post_with_headers: Request failed: {}", e);
-                    write_string_to_caller(&mut caller, "")
-                }
-            }
+            respond(&mut caller, "http_post_with_headers", result, ResponsePart::Body)
         },
     )?;
 
@@ -871,20 +807,7 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
                 })
             });
 
-            match result {
-                Ok(v) => {
-                    store_last_response(&v);
-                    let resp_body = v.get("data")
-                        .and_then(|d| d.get("body"))
-                        .and_then(|b| b.as_str())
-                        .unwrap_or("");
-                    write_string_to_caller(&mut caller, resp_body)
-                }
-                Err(e) => {
-                    error!("http_put_with_headers: Request failed: {}", e);
-                    write_string_to_caller(&mut caller, "")
-                }
-            }
+            respond(&mut caller, "http_put_with_headers", result, ResponsePart::Body)
         },
     )?;
 
@@ -923,20 +846,7 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
                 })
             });
 
-            match result {
-                Ok(v) => {
-                    store_last_response(&v);
-                    let resp_body = v.get("data")
-                        .and_then(|d| d.get("body"))
-                        .and_then(|b| b.as_str())
-                        .unwrap_or("");
-                    write_string_to_caller(&mut caller, resp_body)
-                }
-                Err(e) => {
-                    error!("http_patch_with_headers: Request failed: {}", e);
-                    write_string_to_caller(&mut caller, "")
-                }
-            }
+            respond(&mut caller, "http_patch_with_headers", result, ResponsePart::Body)
         },
     )?;
 
@@ -972,20 +882,7 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
                 })
             });
 
-            match result {
-                Ok(v) => {
-                    store_last_response(&v);
-                    let resp_body = v.get("data")
-                        .and_then(|d| d.get("body"))
-                        .and_then(|b| b.as_str())
-                        .unwrap_or("");
-                    write_string_to_caller(&mut caller, resp_body)
-                }
-                Err(e) => {
-                    error!("http_delete_with_headers: Request failed: {}", e);
-                    write_string_to_caller(&mut caller, "")
-                }
-            }
+            respond(&mut caller, "http_delete_with_headers", result, ResponsePart::Body)
         },
     )?;
 
@@ -1030,21 +927,7 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
                 })
             });
 
-            match result {
-                Ok(v) => {
-                    store_last_response(&v);
-                    let resp_body = v
-                        .get("data")
-                        .and_then(|d| d.get("body"))
-                        .and_then(|b| b.as_str())
-                        .unwrap_or("");
-                    write_string_to_caller(&mut caller, resp_body)
-                }
-                Err(e) => {
-                    error!("http_put_json: Request failed: {}", e);
-                    write_string_to_caller(&mut caller, "")
-                }
-            }
+            respond(&mut caller, "http_put_json", result, ResponsePart::Body)
         },
     )?;
 
@@ -1089,21 +972,7 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
                 })
             });
 
-            match result {
-                Ok(v) => {
-                    store_last_response(&v);
-                    let resp_body = v
-                        .get("data")
-                        .and_then(|d| d.get("body"))
-                        .and_then(|b| b.as_str())
-                        .unwrap_or("");
-                    write_string_to_caller(&mut caller, resp_body)
-                }
-                Err(e) => {
-                    error!("http_patch_json: Request failed: {}", e);
-                    write_string_to_caller(&mut caller, "")
-                }
-            }
+            respond(&mut caller, "http_patch_json", result, ResponsePart::Body)
         },
     )?;
 
@@ -1149,21 +1018,7 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
                 })
             });
 
-            match result {
-                Ok(v) => {
-                    store_last_response(&v);
-                    let resp_body = v
-                        .get("data")
-                        .and_then(|d| d.get("body"))
-                        .and_then(|b| b.as_str())
-                        .unwrap_or("");
-                    write_string_to_caller(&mut caller, resp_body)
-                }
-                Err(e) => {
-                    error!("http_post_form: Request failed: {}", e);
-                    write_string_to_caller(&mut caller, "")
-                }
-            }
+            respond(&mut caller, "http_post_form", result, ResponsePart::Body)
         },
     )?;
 

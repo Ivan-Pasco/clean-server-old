@@ -494,6 +494,7 @@ pub fn start_heartbeat_task(ws_state: SharedWsState, wasm: Arc<WasmInstance>) {
                                     body_bytes: None,
                                     params: std::collections::HashMap::new(),
                                     query: std::collections::HashMap::new(),
+                                    peer_addr: None,
                                 };
                                 let _ = wasm_clone.call_handler_ws(&h_name, req, None, client_id);
                             })

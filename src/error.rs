@@ -173,37 +173,67 @@ impl HttpError {
         Self::new(500, message)
     }
 
-    /// Convert to JSON response body
+    /// The `err.code` for this status (SRV-I002 / SRV-I003): the standard
+    /// code of each status the runtime itself answers, `HTTP_ERROR` otherwise.
+    pub fn code(&self) -> &'static str {
+        error_code_for_status(self.status)
+    }
+
+    /// Convert to the SRV-I002 envelope
+    /// `{"ok":false,"err":{"code":CODE,"message":MESSAGE}}` (plus
+    /// `err.details` when set) — the one error shape every client receives.
     pub fn to_json(&self) -> serde_json::Value {
         let mut obj = serde_json::json!({
             "ok": false,
-            "error": {
-                "code": self.status,
+            "err": {
+                "code": self.code(),
                 "message": self.message
             }
         });
 
         if let Some(details) = &self.details {
-            obj["error"]["details"] = details.clone();
+            obj["err"]["details"] = details.clone();
         }
 
         obj
     }
 }
 
+/// The client-facing message of every internal failure. The details (trap
+/// kind, WASM backtrace, function names) go only to the server log.
+pub const INTERNAL_ERROR_MESSAGE: &str = "Internal server error";
+
+/// The standard `err.code` for an HTTP status (SRV-I003).
+pub fn error_code_for_status(status: u16) -> &'static str {
+    match status {
+        400 => "VALIDATION_ERROR",
+        401 => "AUTH_ERROR",
+        403 => "PERMISSION_DENIED",
+        404 => "NOT_FOUND",
+        429 => "RATE_LIMITED",
+        500 => "INTERNAL_ERROR",
+        _ => "HTTP_ERROR",
+    }
+}
+
+/// Build the SRV-I002 error body `{"ok":false,"err":{"code","message"}}` as
+/// text.
+pub fn error_envelope(code: &str, message: &str) -> String {
+    serde_json::json!({
+        "ok": false,
+        "err": {"code": code, "message": message}
+    })
+    .to_string()
+}
+
 impl From<RuntimeError> for HttpError {
+    /// Only a missing route keeps its message (it names the client's own
+    /// path). Every other runtime failure becomes a generic 500: trap text
+    /// and backtraces never reach the client.
     fn from(err: RuntimeError) -> Self {
         match err {
             RuntimeError::Route { message } => HttpError::not_found(message),
-            RuntimeError::Memory { message } => HttpError::internal_error(message),
-            RuntimeError::Wasm { message, .. } => HttpError::internal_error(message),
-            RuntimeError::Server { message, .. } => HttpError::internal_error(message),
-            RuntimeError::Bridge { message, .. } => HttpError::internal_error(message),
-            RuntimeError::Config { message } => HttpError::internal_error(message),
-            RuntimeError::Io(e) => HttpError::internal_error(e.to_string()),
-            RuntimeError::WithContext { context, message } => {
-                HttpError::internal_error(format!("{}: {}", context, message))
-            }
+            _ => HttpError::internal_error(INTERNAL_ERROR_MESSAGE),
         }
     }
 }
@@ -230,8 +260,35 @@ mod tests {
         let json = err.to_json();
 
         assert_eq!(json["ok"], false);
-        assert_eq!(json["error"]["code"], 404);
-        assert_eq!(json["error"]["message"], "User not found");
+        assert_eq!(json["err"]["code"], "NOT_FOUND");
+        assert_eq!(json["err"]["message"], "User not found");
+        assert!(json.get("error").is_none());
+    }
+
+    #[test]
+    fn test_wasm_failure_becomes_generic_500() {
+        let runtime_err = RuntimeError::wasm(
+            "Handler __route_get_x failed: wasm trap: integer divide by zero — \
+             error while executing at wasm backtrace: 0: 0x1a2b - __route_get_x",
+        );
+        let http_err: HttpError = runtime_err.into();
+        assert_eq!(http_err.status, 500);
+        let body = http_err.to_json().to_string();
+        assert!(!body.contains("backtrace"), "{}", body);
+        assert!(!body.contains("__route_get_x"), "{}", body);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["err"]["code"], "INTERNAL_ERROR");
+        assert_eq!(v["err"]["message"], INTERNAL_ERROR_MESSAGE);
+    }
+
+    #[test]
+    fn test_error_envelope_shape() {
+        let v: serde_json::Value =
+            serde_json::from_str(&error_envelope("RATE_LIMITED", "Too many requests")).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["err"]["code"], "RATE_LIMITED");
+        assert_eq!(v["err"]["message"], "Too many requests");
     }
 
     #[test]

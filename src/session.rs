@@ -391,6 +391,22 @@ impl SessionStore {
         attrs
     }
 
+    /// `Set-Cookie` value carrying the client's CSRF token (AUT-32 double
+    /// submit): readable only by the server (`HttpOnly`), sent on same-site
+    /// requests (`SameSite=Lax`), with the session cookie's `Domain` and
+    /// `Secure` attributes.
+    pub fn format_csrf_cookie(&self, token: &str) -> String {
+        let mut cookie = format!("{}={}; Path=/; SameSite=Lax", CSRF_COOKIE_NAME, token);
+        if let Some(domain) = &self.config.domain {
+            cookie.push_str(&format!("; Domain={}", domain));
+        }
+        if self.config.secure {
+            cookie.push_str("; Secure");
+        }
+        cookie.push_str("; HttpOnly");
+        cookie
+    }
+
     /// Whether a `Set-Cookie` value sets (or clears) the session cookie.
     pub fn is_session_cookie(&self, set_cookie: &str) -> bool {
         set_cookie
@@ -580,7 +596,7 @@ impl SessionStore {
 
 /// A fresh random CSRF token: 64 hex characters from two v4 UUIDs (OS
 /// randomness).
-fn new_csrf_token() -> String {
+pub fn new_csrf_token() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
@@ -594,6 +610,17 @@ pub fn create_session_store(config: SessionConfig) -> SharedSessionStore {
 
 /// Parse cookies from a Cookie header value
 /// Returns a HashMap of cookie name -> value
+/// The cookie holding a client's CSRF token (AUT-32): one token per client,
+/// also for visitors without a session.
+pub const CSRF_COOKIE_NAME: &str = "cl_csrf";
+
+/// The CSRF token in a `Cookie` request header, when there is one.
+pub fn csrf_token_from_cookie_header(cookie_header: &str) -> Option<String> {
+    parse_cookies(cookie_header)
+        .remove(CSRF_COOKIE_NAME)
+        .filter(|token| !token.is_empty())
+}
+
 pub fn parse_cookies(cookie_header: &str) -> HashMap<String, String> {
     let mut cookies = HashMap::new();
 

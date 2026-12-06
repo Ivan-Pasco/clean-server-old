@@ -1,8 +1,9 @@
 //! Crypto & JWT Host Functions (Layer 2)
 //!
 //! Provides cryptographic operations for WASM modules:
-//! - _crypto_hash_password: Hash password (bcrypt/argon2)
-//! - _crypto_verify_password: Verify password against hash
+//! - _crypto_hash_password: Hash password (Argon2id)
+//! - _crypto_verify_password: Verify password against an Argon2id or a
+//!   legacy bcrypt hash
 //! - _crypto_random_bytes: Generate random bytes (base64)
 //! - _crypto_random_hex: Generate random hex string
 //! - _crypto_hash_sha256: SHA-256 hash
@@ -28,13 +29,17 @@ use sha2::{Sha256, Sha512};
 use tracing::{debug, error};
 use wasmtime::{Caller, Linker};
 
+/// The algorithm `_crypto_hash_password` uses: Argon2id (AUTH-C007).
+pub const PASSWORD_HASH_ALGORITHM: &str = "argon2id";
+
 /// Register all crypto and JWT functions with the linker
 pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeResult<()> {
     // =========================================
     // PASSWORD HASHING
     // =========================================
 
-    // _crypto_hash_password - Hash a password using bcrypt
+    // _crypto_hash_password - Hash a password with Argon2id (AUTH-C007),
+    // PHC string `$argon2id$v=19$m=19456,t=2,p=1$...`.
     // Args: password_ptr, password_len
     // Returns: pointer to hash string (length-prefixed)
     linker.func_wrap(
@@ -59,7 +64,7 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
                             "hash",
                             json!({
                                 "password": password,
-                                "algorithm": "bcrypt"
+                                "algorithm": PASSWORD_HASH_ALGORITHM
                             }),
                         )
                         .await
@@ -86,7 +91,9 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
         },
     )?;
 
-    // _crypto_verify_password - Verify a password against a hash
+    // _crypto_verify_password - Verify a password against a hash. Argon2id
+    // hashes and bcrypt hashes (`$2a$`/`$2b$`/`$2y$`, written by servers
+    // before 1.9.131) both verify, so existing accounts keep working.
     // Args: password_ptr, password_len, hash_ptr, hash_len
     // Returns: 1 if valid, 0 if invalid
     linker.func_wrap(

@@ -203,3 +203,48 @@ fn build_query_encodes_json_object_input() {
         got
     );
 }
+
+/// Issue #10 (decision ERR-13): a request that gets no response (here a
+/// refused connection) returns the failure sentinel — the null string
+/// pointer — so the compiler can raise the failure `onError` handles. Before,
+/// it returned a real empty string, indistinguishable from an empty body.
+#[tokio::test(flavor = "multi_thread")]
+async fn http_get_returns_the_null_pointer_when_no_response_arrives() {
+    const WAT: &str = r#"
+(module
+  (import "env" "http_get" (func $get (param i32 i32) (result i32)))
+  (import "env" "http_delete" (func $delete (param i32 i32) (result i32)))
+  (import "env" "http_head" (func $head (param i32 i32) (result i32)))
+  (import "env" "http_post" (func $post (param i32 i32 i32 i32) (result i32)))
+  (import "env" "http_get_response_code" (func $code (result i32)))
+  (memory (export "memory") 4)
+  (global (export "__heap_ptr") (mut i32) (i32.const 4096))
+  (data (i32.const 16) "http://127.0.0.1:1/x")
+  (data (i32.const 64) "{}")
+  (func (export "get") (result i32) (call $get (i32.const 16) (i32.const 20)))
+  (func (export "delete") (result i32) (call $delete (i32.const 16) (i32.const 20)))
+  (func (export "head") (result i32) (call $head (i32.const 16) (i32.const 20)))
+  (func (export "post") (result i32)
+    (call $post (i32.const 16) (i32.const 20) (i32.const 64) (i32.const 2)))
+  (func (export "code") (result i32) (call $code)))
+"#;
+    let engine = wasmtime::Engine::default();
+    let linker = create_linker(&engine).expect("linker");
+    let module = Module::new(&engine, WAT).expect("module");
+    let mut store = Store::new(&engine, WasmState::new(Arc::new(Router::new())));
+    let instance = linker.instantiate(&mut store, &module).expect("instance");
+    for name in ["get", "delete", "head", "post"] {
+        let f = instance
+            .get_typed_func::<(), i32>(&mut store, name)
+            .unwrap();
+        assert_eq!(
+            f.call(&mut store, ()).expect("must not trap"),
+            0,
+            "http_{name} on a refused connection must return the failure sentinel 0"
+        );
+    }
+    let code = instance
+        .get_typed_func::<(), i32>(&mut store, "code")
+        .unwrap();
+    assert_eq!(code.call(&mut store, ()).unwrap(), 0);
+}

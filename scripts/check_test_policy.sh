@@ -52,6 +52,11 @@ TIER2_FILES=(
   request_state_bridge_test.rs
   db_transaction_bridge_test.rs
   async_task_bridge_test.rs
+  password_hash_bridge_test.rs
+  jobs_cancel_bridge_test.rs
+  jobs_worker_test.rs
+  storage_write_cap_test.rs
+  req_ip_bridge_test.rs
 )
 
 TIER3_FILES=(

@@ -175,9 +175,10 @@ pub struct JobConfig {
     pub backoff: BackoffStrategy,
     /// Base retry delay in milliseconds.
     pub delay_ms: u64,
-    /// Maximum handler run time in milliseconds (0 = unlimited).
+    /// Maximum handler run time in milliseconds (0 = the worker ceiling,
+    /// `JOB_TIMEOUT_CEILING_MS`).
     pub timeout_ms: u64,
-    /// Named queue for prioritised processing.
+    /// Named queue; each queue is worked independently of the others.
     pub queue: String,
 }
 
@@ -237,7 +238,7 @@ pub struct JobRecord {
     pub backoff: BackoffStrategy,
     /// Base retry delay in ms (copied from JobConfig at enqueue time).
     pub delay_ms: u64,
-    /// Timeout in ms (0 = unlimited).
+    /// Timeout in ms (0 = the worker ceiling, `JOB_TIMEOUT_CEILING_MS`).
     pub timeout_ms: u64,
     /// Queue name.
     pub queue: String,
@@ -680,6 +681,7 @@ pub async fn register_job(
             r.backoff = config.backoff.clone();
             r.delay_ms = config.delay_ms;
             r.timeout_ms = config.timeout_ms;
+            r.queue = config.queue.clone();
             r.handler = config.handler.clone();
         }
     }
@@ -783,13 +785,19 @@ pub async fn cancel_job(state: &SharedJobsState, job_id: &str) -> bool {
 
     if was_pending {
         debug!("job.cancel: {} cancelled", job_id);
-        if let Some((record, Some(ref p))) = updated_opt
-            && let Err(e) = db_update_job(p, &record).await
+        if let Some((ref record, Some(ref p))) = updated_opt
+            && let Err(e) = db_update_job(p, record).await
         {
             warn!("jobs: failed to persist cancellation of {}: {}", job_id, e);
+            // Keep the memory copy: the database does not have it.
+            return true;
         }
-        // Evict the terminal record from memory to keep the cache lean.
-        state.lock().await.records.remove(job_id);
+        // Evict the terminal record from memory only once SQLite holds it;
+        // without a database the memory copy is the only record, and
+        // `queue.status` must keep reading `cancelled`.
+        if let Some((_, Some(_))) = updated_opt {
+            state.lock().await.records.remove(job_id);
+        }
         return true;
     }
     false
@@ -885,8 +893,9 @@ pub async fn schedule_cron(
         return None;
     }
     if !is_valid_cron(&cron_expr) {
-        warn!(
-            "schedule.cron: invalid cron expression '{}' for schedule '{}'",
+        error!(
+            "schedule.cron: invalid cron expression '{}' for schedule '{}' \
+             (5 fields; numbers in range, month names jan-dec, weekday names sun-sat)",
             cron_expr, name
         );
         return None;
@@ -935,57 +944,126 @@ fn is_valid_cron(expr: &str) -> bool {
     parse_cron_fields(expr).is_some()
 }
 
-/// A parsed single cron field.
-enum CronField {
-    /// `*` — matches every value.
-    Star,
-    /// `*/n` — matches values divisible by n.
-    Step(u32),
-    /// Explicit set of values (from comma lists and ranges).
-    List(Vec<u32>),
+/// One field of a 5-field cron expression, expanded to the set of values it
+/// matches.
+///
+/// Accepted forms: `*`, a number, a name (`jan`–`dec` in the month field,
+/// `sun`–`sat` in the weekday field, any case), a range `a-b`, a step over
+/// `*` or a range (`*/15`, `8-18/2`), and comma lists of these. Every value
+/// must lie inside the field's range; weekday `7` means Sunday. Anything else
+/// makes the whole expression invalid (never a schedule that silently never
+/// fires).
+struct CronField {
+    values: Vec<u32>,
 }
 
 impl CronField {
     fn matches(&self, value: u32) -> bool {
-        match self {
-            CronField::Star => true,
-            CronField::Step(n) => *n > 0 && value.is_multiple_of(*n),
-            CronField::List(vals) => vals.contains(&value),
-        }
+        self.values.contains(&value)
     }
 
-    fn parse(s: &str) -> Option<Self> {
-        if s == "*" {
-            return Some(CronField::Star);
-        }
-        if let Some(step_str) = s.strip_prefix("*/") {
-            let n: u32 = step_str.parse().ok()?;
-            if n == 0 {
+    fn parse(text: &str, kind: CronFieldKind) -> Option<Self> {
+        let (min, max) = kind.range();
+        let mut values: Vec<u32> = Vec::new();
+        for part in text.split(',') {
+            let (base, step) = match part.split_once('/') {
+                Some((base, step)) => {
+                    let step: u32 = step.parse().ok()?;
+                    if step == 0 {
+                        return None;
+                    }
+                    (base, step)
+                }
+                None => (part, 1),
+            };
+            let (start, end) = if base == "*" {
+                (min, max)
+            } else if let Some((a, b)) = base.split_once('-') {
+                (kind.value(a)?, kind.value(b)?)
+            } else {
+                let v = kind.value(base)?;
+                // `5/10` (a start with a step) runs to the end of the range.
+                if step > 1 { (v, max) } else { (v, v) }
+            };
+            if start > end {
                 return None;
             }
-            return Some(CronField::Step(n));
-        }
-        // Comma-separated list of values and/or ranges.
-        let mut values: Vec<u32> = Vec::new();
-        for part in s.split(',') {
-            if let Some((start_s, end_s)) = part.split_once('-') {
-                let a: u32 = start_s.trim().parse().ok()?;
-                let b: u32 = end_s.trim().parse().ok()?;
-                if a > b {
-                    return None;
-                }
-                for v in a..=b {
-                    values.push(v);
-                }
-            } else {
-                let v: u32 = part.trim().parse().ok()?;
-                values.push(v);
+            let mut v = start;
+            while v <= end {
+                values.push(kind.normalize(v));
+                v += step;
             }
         }
         if values.is_empty() {
             return None;
         }
-        Some(CronField::List(values))
+        values.sort_unstable();
+        values.dedup();
+        Some(CronField { values })
+    }
+}
+
+/// Which of the five cron fields is being parsed.
+#[derive(Clone, Copy)]
+enum CronFieldKind {
+    Minute,
+    Hour,
+    DayOfMonth,
+    Month,
+    DayOfWeek,
+}
+
+const MONTH_NAMES: [&str; 12] = [
+    "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+];
+const WEEKDAY_NAMES: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+
+impl CronFieldKind {
+    /// Inclusive range of values written in this field.
+    fn range(self) -> (u32, u32) {
+        match self {
+            CronFieldKind::Minute => (0, 59),
+            CronFieldKind::Hour => (0, 23),
+            CronFieldKind::DayOfMonth => (1, 31),
+            CronFieldKind::Month => (1, 12),
+            // 0 and 7 are both Sunday.
+            CronFieldKind::DayOfWeek => (0, 7),
+        }
+    }
+
+    /// Read one value (a number or, in the month and weekday fields, a
+    /// name) and check it lies inside the field's range.
+    fn value(self, text: &str) -> Option<u32> {
+        let lower = text.to_ascii_lowercase();
+        let named = match self {
+            CronFieldKind::Month => MONTH_NAMES
+                .iter()
+                .position(|n| *n == lower)
+                .map(|i| i as u32 + 1),
+            CronFieldKind::DayOfWeek => WEEKDAY_NAMES
+                .iter()
+                .position(|n| *n == lower)
+                .map(|i| i as u32),
+            _ => None,
+        };
+        let v = match named {
+            Some(v) => v,
+            None => {
+                if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                text.parse().ok()?
+            }
+        };
+        let (min, max) = self.range();
+        (min..=max).contains(&v).then_some(v)
+    }
+
+    fn normalize(self, v: u32) -> u32 {
+        match self {
+            CronFieldKind::DayOfWeek if v == 7 => 0,
+            _ => v,
+        }
     }
 }
 
@@ -1004,51 +1082,55 @@ fn parse_cron_fields(expr: &str) -> Option<CronFields> {
         return None;
     }
     Some(CronFields {
-        minute: CronField::parse(parts[0])?,
-        hour: CronField::parse(parts[1])?,
-        dom: CronField::parse(parts[2])?,
-        month: CronField::parse(parts[3])?,
-        dow: CronField::parse(parts[4])?,
+        minute: CronField::parse(parts[0], CronFieldKind::Minute)?,
+        hour: CronField::parse(parts[1], CronFieldKind::Hour)?,
+        dom: CronField::parse(parts[2], CronFieldKind::DayOfMonth)?,
+        month: CronField::parse(parts[3], CronFieldKind::Month)?,
+        dow: CronField::parse(parts[4], CronFieldKind::DayOfWeek)?,
     })
 }
 
-/// Compute how long until the next tick of a 5-field cron expression.
-///
-/// Scans forward minute-by-minute from now.  Returns `None` only if no match
-/// is found within one year (guards against impossible expressions like
-/// `0 0 31 2 *` — Feb 31st never fires).
-pub fn next_cron_tick(expr: &str) -> Option<Duration> {
-    use chrono::{Datelike, Timelike, Utc};
+/// The first minute strictly after `after`'s minute that matches `expr`
+/// (UTC). `None` when the expression is invalid or nothing matches within
+/// one year (e.g. `0 0 31 2 *`, Feb 31st).
+pub fn next_cron_time(
+    expr: &str,
+    after: chrono::DateTime<chrono::Utc>,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    use chrono::{Datelike, Timelike};
 
     let fields = parse_cron_fields(expr)?;
-    let now = Utc::now();
-
-    // Start from the next whole minute.
-    let base = now.with_second(0).and_then(|t| t.with_nanosecond(0))?;
+    let base = after.with_second(0).and_then(|t| t.with_nanosecond(0))?;
     let mut candidate = base + chrono::Duration::minutes(1);
 
     for _ in 0..(366 * 24 * 60) {
-        let m = candidate.minute();
-        let h = candidate.hour();
-        let d = candidate.day();
-        let mo = candidate.month();
-        let wd = candidate.weekday().num_days_from_sunday();
-
-        if fields.minute.matches(m)
-            && fields.hour.matches(h)
-            && fields.dom.matches(d)
-            && fields.month.matches(mo)
-            && fields.dow.matches(wd)
+        if fields.minute.matches(candidate.minute())
+            && fields.hour.matches(candidate.hour())
+            && fields.dom.matches(candidate.day())
+            && fields.month.matches(candidate.month())
+            && fields
+                .dow
+                .matches(candidate.weekday().num_days_from_sunday())
         {
-            let delta = candidate.signed_duration_since(now);
-            let secs = delta.num_seconds().max(0) as u64;
-            return Some(Duration::from_secs(secs));
+            return Some(candidate);
         }
-
         candidate += chrono::Duration::minutes(1);
     }
 
     None
+}
+
+/// How long until the next tick of a 5-field cron expression, to the
+/// millisecond (a whole-second wait would wake just before the minute and
+/// fire the same minute again).
+pub fn next_cron_tick(expr: &str) -> Option<Duration> {
+    let now = chrono::Utc::now();
+    let next = next_cron_time(expr, now)?;
+    Some(
+        next.signed_duration_since(now)
+            .to_std()
+            .unwrap_or(Duration::ZERO),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1093,6 +1175,9 @@ pub fn start_worker_loop(
 
         info!("Job worker loop started");
         let mut last_heartbeat = Instant::now();
+        // Queues with a task working through their due jobs.
+        let busy_queues: Arc<std::sync::Mutex<std::collections::HashSet<String>>> =
+            Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
 
         loop {
             tokio::time::sleep(WORKER_POLL_INTERVAL).await;
@@ -1106,146 +1191,189 @@ pub fn start_worker_loop(
                 last_heartbeat = Instant::now();
             }
 
-            // Collect due pending jobs (up to MAX_JOBS_PER_POLL).
-            let due_jobs: Vec<JobRecord> = {
+            // Due pending jobs of every queue that is not busy, oldest first
+            // (by scheduled time, then enqueue time — JOB-18). Each named
+            // queue is worked by its own task, so a slow queue never holds
+            // up another one (JOB-06 `queue`).
+            let batches: Vec<(String, Vec<JobRecord>)> = {
                 let store = state.lock().await;
                 let now = now_ms();
-                store
+                let busy = busy_queues.lock().expect("busy queue set poisoned");
+                let mut due: Vec<&JobRecord> = store
                     .records
                     .values()
-                    .filter(|r| r.status == JobStatus::Pending && r.scheduled_at <= now)
-                    .take(MAX_JOBS_PER_POLL)
-                    .cloned()
-                    .collect()
+                    .filter(|r| {
+                        r.status == JobStatus::Pending
+                            && r.scheduled_at <= now
+                            && !busy.contains(&r.queue)
+                    })
+                    .collect();
+                due.sort_by(|a, b| {
+                    (a.scheduled_at, a.created_at, &a.id).cmp(&(
+                        b.scheduled_at,
+                        b.created_at,
+                        &b.id,
+                    ))
+                });
+                let mut batches: Vec<(String, Vec<JobRecord>)> = Vec::new();
+                for r in due {
+                    match batches.iter_mut().find(|(q, _)| *q == r.queue) {
+                        Some((_, jobs)) if jobs.len() < MAX_JOBS_PER_POLL => jobs.push(r.clone()),
+                        Some(_) => {}
+                        None => batches.push((r.queue.clone(), vec![r.clone()])),
+                    }
+                }
+                batches
             };
 
-            for job in due_jobs {
-                // Atomically claim the job: Pending → Running.
-                let (claimed, pool) = {
-                    let mut store = state.lock().await;
-                    if let Some(r) = store.records.get_mut(&job.id) {
-                        if r.status == JobStatus::Pending {
-                            r.status = JobStatus::Running;
-                            r.attempt += 1;
-                            r.updated_at = now_ms();
-                            (true, store.sqlite_pool.clone())
-                        } else {
-                            (false, None)
-                        }
-                    } else {
-                        (false, None)
-                    }
-                };
-
-                if !claimed {
-                    debug!("job {}: skipped (already claimed)", job.id);
-                    continue;
-                }
-
-                // Persist the Running status.
-                if let Some(ref p) = pool {
-                    let updated = state.lock().await.records.get(&job.id).cloned();
-                    if let Some(ref r) = updated
-                        && let Err(e) = db_update_job(p, r).await
-                    {
-                        warn!(
-                            "jobs: failed to persist running status for {}: {}",
-                            job.id, e
-                        );
-                    }
-                }
-
-                let attempt = state
+            for (queue, jobs) in batches {
+                busy_queues
                     .lock()
-                    .await
-                    .records
-                    .get(&job.id)
-                    .map(|r| r.attempt)
-                    .unwrap_or(1);
+                    .expect("busy queue set poisoned")
+                    .insert(queue.clone());
+                let state = state.clone();
+                let wasm = wasm.clone();
+                let busy_queues = busy_queues.clone();
+                tokio::spawn(async move {
+                    for job in jobs {
+                        run_job(&state, &wasm, job).await;
+                    }
+                    busy_queues
+                        .lock()
+                        .expect("busy queue set poisoned")
+                        .remove(&queue);
+                });
+            }
+        }
+    });
+}
 
-                debug!(
-                    "job {}: starting attempt {}/{}",
-                    job.id, attempt, job.max_attempts
-                );
+/// The longest a job attempt may run when its declaration sets no
+/// `timeout` (JOB-06: 0 means the worker ceiling, 300 s).
+pub const JOB_TIMEOUT_CEILING_MS: u64 = 300_000;
 
-                // Execute the WASM handler in spawn_blocking with task-local context.
-                let wasm_clone = wasm.clone();
-                let handler_name = job.handler.clone();
-                let job_id_clone = job.id.clone();
-                let job_args_clone = job.args.clone();
-                let attempt_i32 = attempt as i32;
+/// Claim one due job, run its handler (stopped at its timeout) and record
+/// the outcome.
+async fn run_job(state: &SharedJobsState, wasm: &Arc<WasmInstance>, job: JobRecord) {
+    // Atomically claim the job: Pending → Running.
+    let (claimed, pool) = {
+        let mut store = state.lock().await;
+        if let Some(r) = store.records.get_mut(&job.id) {
+            if r.status == JobStatus::Pending {
+                r.status = JobStatus::Running;
+                r.attempt += 1;
+                r.updated_at = now_ms();
+                (true, store.sqlite_pool.clone())
+            } else {
+                (false, None)
+            }
+        } else {
+            (false, None)
+        }
+    };
 
-                let call_result = tokio::task::spawn_blocking(move || {
-                    JOB_CURRENT_ID.sync_scope(job_id_clone, || {
-                        JOB_CURRENT_ARGS.sync_scope(job_args_clone, || {
-                            JOB_CURRENT_ATTEMPT.sync_scope(attempt_i32, || {
-                                JOB_RETRY_OVERRIDE_MS.sync_scope(
-                                    std::cell::Cell::new(-1i64),
-                                    || {
-                                        JOB_EXPLICIT_FAIL.sync_scope(
-                                            std::cell::RefCell::new(None),
-                                            || {
-                                                JOB_EXPLICIT_SUCCEED.sync_scope(
-                                                    std::cell::RefCell::new(None),
-                                                    || {
-                                                        let req = RequestContext {
-                                                            method: "JOB".to_string(),
-                                                            path: String::new(),
-                                                            headers: Vec::new(),
-                                                            body: String::new(),
-                                                            body_bytes: None,
-                                                            params: std::collections::HashMap::new(
-                                                            ),
-                                                            query: std::collections::HashMap::new(),
-                                                        };
-                                                        let handler_result = wasm_clone
-                                                            .call_handler_job(
-                                                                &handler_name,
-                                                                req,
-                                                                None,
-                                                            );
+    if !claimed {
+        debug!("job {}: skipped (already claimed)", job.id);
+        return;
+    }
 
-                                                        let retry_override = JOB_RETRY_OVERRIDE_MS
-                                                            .try_with(|c| c.get())
-                                                            .unwrap_or(-1);
-                                                        let explicit_fail = JOB_EXPLICIT_FAIL
-                                                            .try_with(|r| r.borrow().clone())
-                                                            .unwrap_or(None);
-                                                        let explicit_succeed = JOB_EXPLICIT_SUCCEED
-                                                            .try_with(|r| r.borrow().clone())
-                                                            .unwrap_or(None);
+    // Persist the Running status.
+    if let Some(ref p) = pool {
+        let updated = state.lock().await.records.get(&job.id).cloned();
+        if let Some(ref r) = updated
+            && let Err(e) = db_update_job(p, r).await
+        {
+            warn!(
+                "jobs: failed to persist running status for {}: {}",
+                job.id, e
+            );
+        }
+    }
 
-                                                        JobOutcome {
-                                                            handler_result,
-                                                            retry_override_ms: retry_override,
-                                                            explicit_fail,
-                                                            explicit_succeed,
-                                                        }
-                                                    },
-                                                )
-                                            },
-                                        )
-                                    },
-                                )
+    let attempt = state
+        .lock()
+        .await
+        .records
+        .get(&job.id)
+        .map(|r| r.attempt)
+        .unwrap_or(1);
+
+    let timeout_ms = if job.timeout_ms == 0 {
+        JOB_TIMEOUT_CEILING_MS
+    } else {
+        job.timeout_ms
+    };
+
+    debug!(
+        "job {}: starting attempt {}/{} on queue '{}' (timeout {} ms)",
+        job.id, attempt, job.max_attempts, job.queue, timeout_ms
+    );
+
+    // Execute the WASM handler in spawn_blocking with task-local context.
+    let wasm_clone = wasm.clone();
+    let handler_name = job.handler.clone();
+    let job_id_clone = job.id.clone();
+    let job_args_clone = job.args.clone();
+    let attempt_i32 = attempt as i32;
+
+    let call_result = tokio::task::spawn_blocking(move || {
+        JOB_CURRENT_ID.sync_scope(job_id_clone, || {
+            JOB_CURRENT_ARGS.sync_scope(job_args_clone, || {
+                JOB_CURRENT_ATTEMPT.sync_scope(attempt_i32, || {
+                    JOB_RETRY_OVERRIDE_MS.sync_scope(std::cell::Cell::new(-1i64), || {
+                        JOB_EXPLICIT_FAIL.sync_scope(std::cell::RefCell::new(None), || {
+                            JOB_EXPLICIT_SUCCEED.sync_scope(std::cell::RefCell::new(None), || {
+                                let req = RequestContext {
+                                    method: "JOB".to_string(),
+                                    path: String::new(),
+                                    headers: Vec::new(),
+                                    body: String::new(),
+                                    body_bytes: None,
+                                    params: std::collections::HashMap::new(),
+                                    query: std::collections::HashMap::new(),
+                                    peer_addr: None,
+                                };
+                                let handler_result = wasm_clone.call_handler_job_with_timeout(
+                                    &handler_name,
+                                    req,
+                                    None,
+                                    timeout_ms,
+                                );
+
+                                let retry_override =
+                                    JOB_RETRY_OVERRIDE_MS.try_with(|c| c.get()).unwrap_or(-1);
+                                let explicit_fail = JOB_EXPLICIT_FAIL
+                                    .try_with(|r| r.borrow().clone())
+                                    .unwrap_or(None);
+                                let explicit_succeed = JOB_EXPLICIT_SUCCEED
+                                    .try_with(|r| r.borrow().clone())
+                                    .unwrap_or(None);
+
+                                JobOutcome {
+                                    handler_result,
+                                    retry_override_ms: retry_override,
+                                    explicit_fail,
+                                    explicit_succeed,
+                                }
                             })
                         })
                     })
                 })
-                .await;
+            })
+        })
+    })
+    .await;
 
-                match call_result {
-                    Err(join_err) => {
-                        let err_msg = format!("Job handler task panicked: {}", join_err);
-                        error!("job {}: {}", job.id, err_msg);
-                        apply_failure(&state, &job, attempt, err_msg).await;
-                    }
-                    Ok(outcome) => {
-                        apply_outcome(&state, &job, attempt, outcome).await;
-                    }
-                }
-            }
+    match call_result {
+        Err(join_err) => {
+            let err_msg = format!("Job handler task panicked: {}", join_err);
+            error!("job {}: {}", job.id, err_msg);
+            apply_failure(state, &job, attempt, err_msg).await;
         }
-    });
+        Ok(outcome) => {
+            apply_outcome(state, &job, attempt, outcome).await;
+        }
+    }
 }
 
 /// The bundled outcome of a single job handler invocation.
@@ -1481,6 +1609,11 @@ pub fn start_cron_scheduler(state: SharedJobsState, wasm: Arc<WasmInstance>) {
                         sched.name, sched.cron_expr
                     );
 
+                    // The minute that fired last. The next firing is always
+                    // computed strictly after it, so one matching minute
+                    // fires exactly once even when the sleep wakes early.
+                    let mut last_fired: Option<chrono::DateTime<chrono::Utc>> = None;
+
                     loop {
                         let still_active = state_clone
                             .lock()
@@ -1495,24 +1628,35 @@ pub fn start_cron_scheduler(state: SharedJobsState, wasm: Arc<WasmInstance>) {
                             break;
                         }
 
-                        let wait = match next_cron_tick(&sched.cron_expr) {
-                            Some(d) => d,
+                        // `next_cron_time` returns a minute strictly after
+                        // `from`, so never the minute that already fired.
+                        let now = chrono::Utc::now();
+                        let from = match last_fired {
+                            Some(last) if last > now => last,
+                            _ => now,
+                        };
+                        let fire_at = match next_cron_time(&sched.cron_expr, from) {
+                            Some(t) => t,
                             None => {
-                                warn!(
+                                error!(
                                     "cron '{}': cannot compute next tick for '{}', deactivating",
                                     sched.name, sched.cron_expr
                                 );
                                 break;
                             }
                         };
+                        // Sleep until the firing minute; repeat if the timer
+                        // woke before it.
+                        loop {
+                            let remaining = fire_at.signed_duration_since(chrono::Utc::now());
+                            match remaining.to_std() {
+                                Ok(d) if !d.is_zero() => tokio::time::sleep(d).await,
+                                _ => break,
+                            }
+                        }
+                        last_fired = Some(fire_at);
 
-                        debug!(
-                            "cron '{}': next tick in {:.1}s",
-                            sched.name,
-                            wait.as_secs_f64()
-                        );
-
-                        tokio::time::sleep(wait).await;
+                        debug!("cron '{}': tick for {}", sched.name, fire_at.to_rfc3339());
 
                         let still_active = state_clone
                             .lock()
@@ -1545,6 +1689,7 @@ pub fn start_cron_scheduler(state: SharedJobsState, wasm: Arc<WasmInstance>) {
                                 body_bytes: None,
                                 params: std::collections::HashMap::new(),
                                 query: std::collections::HashMap::new(),
+                                peer_addr: None,
                             };
                             wasm_fire.call_handler_job(&h_name, req, None)
                         })
@@ -1646,15 +1791,10 @@ mod tests {
         let cancelled = cancel_job(&state, &id).await;
         assert!(cancelled, "cancel should succeed for a pending job");
 
-        // After cancellation the record is evicted from the in-memory cache; status
-        // falls back to the DB.  Without a DB wired in the fallback returns not_found,
-        // which is the correct behaviour for the pure in-memory test path.
+        // Updated: issue #17 (JOB-14) — without SQLite the cancelled record
+        // stays in memory, so its status reads `cancelled`, never `not_found`.
         let status = job_status(&state, &id).await;
-        assert!(
-            status == "cancelled" || status == "not_found",
-            "expected cancelled or not_found, got {}",
-            status
-        );
+        assert_eq!(status, "cancelled");
 
         // Second cancel should return false regardless.
         let cancelled_again = cancel_job(&state, &id).await;
@@ -1771,6 +1911,77 @@ mod tests {
         assert!(!is_valid_cron("* * * * * *")); // too many fields
         assert!(!is_valid_cron("*/0 * * * *")); // zero step
         assert!(!is_valid_cron(""));
+    }
+
+    #[test]
+    fn cron_accepts_month_and_weekday_names() {
+        // Issue #20: names were rejected at start and the schedule dropped.
+        assert!(is_valid_cron("0 8 * * mon"));
+        assert!(is_valid_cron("0 8 * * MON-FRI"));
+        assert!(is_valid_cron("0 0 1 jan,jul *"));
+        assert!(is_valid_cron("0 0 * * sun,7"));
+        let f = parse_cron_fields("0 8 * jun-aug sat,sun").unwrap();
+        assert_eq!(f.month.values, vec![6, 7, 8]);
+        assert_eq!(f.dow.values, vec![0, 6]);
+    }
+
+    #[test]
+    fn cron_rejects_out_of_range_fields() {
+        // Issue #20: `dow 9` was accepted and never fired.
+        assert!(!is_valid_cron("0 8 * * 9"));
+        assert!(!is_valid_cron("60 * * * *"));
+        assert!(!is_valid_cron("0 24 * * *"));
+        assert!(!is_valid_cron("0 0 0 * *"));
+        assert!(!is_valid_cron("0 0 32 * *"));
+        assert!(!is_valid_cron("0 0 * 13 *"));
+        assert!(!is_valid_cron("0 0 * 0 *"));
+        assert!(!is_valid_cron("0 0 * * mon-xyz"));
+        assert!(!is_valid_cron("0 0 * jan *x"));
+        assert!(!is_valid_cron("0 0 * * -1"));
+        assert!(!is_valid_cron("0 0 * mon *")); // weekday name in the month field
+    }
+
+    #[test]
+    fn cron_steps_start_at_the_field_minimum() {
+        let f = parse_cron_fields("*/20 8-12/2 */10 * *").unwrap();
+        assert_eq!(f.minute.values, vec![0, 20, 40]);
+        assert_eq!(f.hour.values, vec![8, 10, 12]);
+        assert_eq!(f.dom.values, vec![1, 11, 21, 31]);
+    }
+
+    #[test]
+    fn cron_next_time_is_strictly_after_the_fired_minute() {
+        // Issue #15: a wait truncated to whole seconds woke just before the
+        // minute and fired the same minute hundreds of times. The next
+        // firing computed from any instant inside or just before a fired
+        // minute is a later minute.
+        use chrono::TimeZone;
+        let fired = chrono::Utc.with_ymd_and_hms(2026, 12, 6, 4, 18, 0).unwrap();
+        let just_before = fired - chrono::Duration::milliseconds(480);
+        assert_eq!(next_cron_time("* * * * *", just_before), Some(fired));
+        let next = next_cron_time("* * * * *", fired).unwrap();
+        assert_eq!(next, fired + chrono::Duration::minutes(1));
+        let inside = fired + chrono::Duration::milliseconds(999);
+        assert_eq!(next_cron_time("* * * * *", inside), Some(next));
+    }
+
+    #[test]
+    fn cron_next_time_matches_names() {
+        use chrono::TimeZone;
+        // 2026-12-06 is a Sunday; the next Monday 08:00 is 2026-12-07.
+        let now = chrono::Utc.with_ymd_and_hms(2026, 12, 6, 12, 0, 0).unwrap();
+        let next = next_cron_time("0 8 * * mon", now).unwrap();
+        assert_eq!(
+            next,
+            chrono::Utc.with_ymd_and_hms(2026, 12, 7, 8, 0, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn cron_tick_is_not_truncated_to_whole_seconds() {
+        let wait = next_cron_tick("* * * * *").unwrap();
+        assert!(wait <= Duration::from_secs(60));
+        assert!(wait > Duration::ZERO);
     }
 
     #[tokio::test]

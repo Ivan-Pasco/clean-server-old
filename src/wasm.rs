@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use tokio::sync::RwLock as TokioRwLock;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 use wasmtime::{Engine, Instance, Module, Store, StoreLimits, StoreLimitsBuilder, Trap};
 
 /// Shared database bridge type
@@ -331,6 +331,10 @@ pub struct RequestContext {
     pub body_bytes: Option<Vec<u8>>,
     pub params: std::collections::HashMap<String, String>,
     pub query: std::collections::HashMap<String, String>,
+    /// The address of the connected peer (`ip` or `ip:port` text without the
+    /// port), when the request came over a socket. `req.ip()` falls back to
+    /// it when no forwarding header names the client.
+    pub peer_addr: Option<String>,
 }
 
 /// Authentication context
@@ -446,6 +450,43 @@ fn classify_handler_error(handler_name: &str, err: wasmtime::Error) -> RuntimeEr
 /// Override at runtime with `CLEAN_SERVER_MEMORY_LIMIT_MB`, in megabytes,
 /// e.g. `CLEAN_SERVER_MEMORY_LIMIT_MB=512`.
 const DEFAULT_MEMORY_LIMIT: usize = 128 * 1024 * 1024;
+
+/// How often the engine's epoch advances. Job timeouts are enforced to
+/// this resolution.
+pub const EPOCH_TICK: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The epoch deadline of every store that has no time limit: far beyond
+/// anything a running server reaches, without overflowing the deadline sum.
+const NO_EPOCH_DEADLINE: u64 = u64::MAX / 2;
+
+/// Epoch ticks after which a store running for `timeout_ms` is stopped. One
+/// extra tick because the first tick may come at any point of the interval.
+fn epoch_ticks_for(timeout_ms: u64) -> u64 {
+    timeout_ms.div_ceil(EPOCH_TICK.as_millis() as u64) + 1
+}
+
+/// Advance `engine`'s epoch every `EPOCH_TICK` for as long as the engine
+/// lives.
+fn start_epoch_ticker(engine: &Engine) {
+    let weak = engine.weak();
+    let spawned = std::thread::Builder::new()
+        .name("clean-epoch-ticker".to_string())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(EPOCH_TICK);
+                match weak.upgrade() {
+                    Some(engine) => engine.increment_epoch(),
+                    None => break,
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        error!(
+            "Failed to start the epoch ticker; job timeouts are not enforced: {}",
+            e
+        );
+    }
+}
 
 /// Read `CLEAN_SERVER_MEMORY_LIMIT_MB` from the environment and convert
 /// to bytes. Returns `DEFAULT_MEMORY_LIMIT` when the env var is unset or
@@ -886,8 +927,14 @@ impl WasmInstance {
             debug!("Module loaded without permission enforcement (no clean:permissions section)");
         }
 
-        // Create engine
-        let engine = Engine::default();
+        // Create engine. Epoch interruption lets the job worker stop a job
+        // that runs past its timeout (frame.jobs `timeout`, JOB-06); every
+        // other store gets a deadline it never reaches.
+        let mut engine_config = wasmtime::Config::new();
+        engine_config.epoch_interruption(true);
+        let engine = Engine::new(&engine_config)
+            .map_err(|e| RuntimeError::wasm(format!("Failed to create WASM engine: {}", e)))?;
+        start_epoch_ticker(&engine);
 
         // Compile module. When wasmtime rejects the bytes, assemble a
         // structured diagnostic bundle (see `error_reporting`) before
@@ -1012,6 +1059,7 @@ impl WasmInstance {
         state.smtp_state = self.smtp_state.clone();
         let mut store = Store::new(&self.engine, state);
         store.limiter(|state| &mut state.limits);
+        store.set_epoch_deadline(NO_EPOCH_DEADLINE);
         // Copy the resolved callback contracts into the fresh state so bridge
         // functions like `_ui_render_page` can look up their dispatch rules.
         store.data_mut().callbacks = self.callbacks.lock().clone();
@@ -1373,35 +1421,56 @@ impl WasmInstance {
         request: RequestContext,
         auth_context: Option<AuthContext>,
     ) -> crate::error::RuntimeResult<()> {
+        self.call_handler_job_with_timeout(handler_name, request, auth_context, 0)
+    }
+
+    /// Call a job handler and stop it once it has run `timeout_ms`
+    /// milliseconds (0 = no limit). A stopped handler is an error
+    /// ("timed out"), counted by the worker as a failed attempt.
+    pub fn call_handler_job_with_timeout(
+        &self,
+        handler_name: &str,
+        request: RequestContext,
+        auth_context: Option<AuthContext>,
+        timeout_ms: u64,
+    ) -> crate::error::RuntimeResult<()> {
         let (mut store, instance) = self.create_instance()?;
 
         store.data_mut().set_request(request);
         if let Some(auth) = auth_context {
             store.data_mut().auth_context = Some(auth);
         }
+        if timeout_ms > 0 {
+            store.set_epoch_deadline(epoch_ticks_for(timeout_ms));
+        }
 
         tracing::debug!("Calling job handler: {}", handler_name);
+
+        let job_error = |e: wasmtime::Error| {
+            if matches!(e.downcast_ref::<Trap>(), Some(Trap::Interrupt)) {
+                crate::error::RuntimeError::wasm(format!(
+                    "Job handler {} timed out after {} ms",
+                    handler_name, timeout_ms
+                ))
+            } else {
+                crate::error::RuntimeError::wasm(format!(
+                    "Job handler {} failed: {}",
+                    handler_name,
+                    format_wasm_error(&e)
+                ))
+            }
+        };
 
         // Job handlers may export as () -> i32 or () -> ().
         // Try both signatures; the return value is discarded.
         if let Ok(handler) = instance.get_typed_func::<(), i32>(&mut store, handler_name) {
-            let _ = handler.call(&mut store, ()).map_err(|e| {
-                crate::error::RuntimeError::wasm(format!(
-                    "Job handler {} failed: {}",
-                    handler_name, e
-                ))
-            })?;
+            let _ = handler.call(&mut store, ()).map_err(job_error)?;
             run_async_tasks(&mut store, &instance);
             return Ok(());
         }
 
         if let Ok(handler) = instance.get_typed_func::<(), ()>(&mut store, handler_name) {
-            handler.call(&mut store, ()).map_err(|e| {
-                crate::error::RuntimeError::wasm(format!(
-                    "Job handler {} failed: {}",
-                    handler_name, e
-                ))
-            })?;
+            handler.call(&mut store, ()).map_err(job_error)?;
             run_async_tasks(&mut store, &instance);
             return Ok(());
         }
@@ -1625,6 +1694,7 @@ mod tests {
             body_bytes: None,
             params: std::collections::HashMap::new(),
             query: std::collections::HashMap::new(),
+            peer_addr: None,
         };
 
         state.set_request(request);
@@ -1650,6 +1720,7 @@ mod tests {
             body_bytes: None,
             params,
             query,
+            peer_addr: None,
         };
 
         assert_eq!(request.method, "GET");

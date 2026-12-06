@@ -26,7 +26,7 @@
 //!
 //! ### JSON and Async (portable, shared by every host)
 //! - JSON: _json_decode_v2, _json_encode_v2, _json_encode_pretty_v2, _json_get
-//! - Async: _async_fire_slot, _async_await_slot (host drains with `run_async_tasks`)
+//! - Async: _async_fire_slot, _async_await_slot, _async_task_failed (host drains with `run_async_tasks`)
 //!
 //! ### Memory Runtime
 //! - mem_alloc, mem_retain, mem_release, mem_scope_push, mem_scope_pop
@@ -48,7 +48,7 @@ mod state;
 mod string_ops;
 
 pub use array_funcs::reset_array_store;
-pub use async_funcs::{run_async_tasks, AsyncTaskFailure};
+pub use async_funcs::{run_async_tasks, task_failure_line, AsyncTaskFailure};
 pub use list_funcs::reset_list_store;
 // NOTE: HTTP Server functions (Layer 3) are NOT in host-bridge.
 // They are server-specific and implemented in clean-server/src/bridge.rs.

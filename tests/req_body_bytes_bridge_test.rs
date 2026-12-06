@@ -90,6 +90,7 @@ impl BridgeHarness {
             body_bytes: Some(bytes),
             params: Default::default(),
             query: Default::default(),
+            peer_addr: None,
         });
     }
 
@@ -102,6 +103,7 @@ impl BridgeHarness {
             body_bytes: None,
             params: Default::default(),
             query: Default::default(),
+            peer_addr: None,
         });
     }
 
@@ -114,6 +116,7 @@ impl BridgeHarness {
             body_bytes: Some(bytes),
             params: Default::default(),
             query: Default::default(),
+            peer_addr: None,
         });
     }
 

@@ -207,6 +207,7 @@ fn request(path: &str) -> RequestContext {
         body_bytes: None,
         params: HashMap::new(),
         query: HashMap::new(),
+        peer_addr: None,
     }
 }
 
@@ -274,4 +275,42 @@ fn tasks_fired_by_a_request_handler_run_after_it_returns() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Issue #12: a task whose call raised an unhandled error reports it through
+/// `_async_task_failed(name, message)` (raw ptr/len strings); the host logs
+/// the function name and the message and the program goes on.
+#[test]
+fn a_failed_task_is_reported_with_its_function_name_and_message() {
+    const WAT: &str = r#"
+(module
+  (import "env" "_async_task_failed" (func $failed (param i32 i32 i32 i32)))
+  (memory (export "memory") 1)
+  (global $heap (export "__heap_ptr") (mut i32) (i32.const 1024))
+  (func (export "malloc") (param $size i32) (result i32)
+    (local $ptr i32)
+    (local.set $ptr (global.get $heap))
+    (global.set $heap (i32.add (global.get $heap) (local.get $size)))
+    (local.get $ptr))
+  (data (i32.const 16) "boom")
+  (data (i32.const 32) "bad")
+  (data (i32.const 48) "\02\00\00\00ok")
+  (func (export "__route_handler_report") (result i32)
+    (call $failed (i32.const 16) (i32.const 4) (i32.const 32) (i32.const 3))
+    (i32.const 48)))
+"#;
+    let rt = runtime();
+    let _guard = rt.enter();
+    let wasm = wat::parse_str(WAT).expect("valid WAT");
+    let instance =
+        WasmInstance::from_bytes(&wasm, Arc::new(Router::new())).expect("module should load");
+    instance.initialize().expect("start");
+    let body = instance
+        .call_handler("__route_handler_report", request("/report"))
+        .expect("reporting a failed task must not trap");
+    assert_eq!(body, "ok");
+    assert_eq!(
+        host_bridge::wasm_linker::task_failure_line("boom", "bad"),
+        "[ERROR] background task 'boom' failed: bad"
+    );
 }

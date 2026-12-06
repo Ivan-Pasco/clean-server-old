@@ -184,6 +184,7 @@ fn request(headers: &[(&str, &str)], query: &[(&str, &str)]) -> RequestContext {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect::<HashMap<_, _>>(),
+        peer_addr: None,
     }
 }
 

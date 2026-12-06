@@ -5,7 +5,7 @@
 use crate::build_manifest::{
     BuildManifest, CallbackContract, ResolvedArtifact, purpose as artifact_purpose,
 };
-use crate::error::{HttpError, RuntimeError, RuntimeResult};
+use crate::error::{HttpError, RuntimeError, RuntimeResult, error_envelope};
 use crate::rate_limit::{RateLimiter, SharedRateLimiter, rate_limit_middleware};
 use crate::router::{HttpMethod, SharedRouter};
 use crate::runtime_config::{CorsConfig, RuntimeConfig};
@@ -419,7 +419,10 @@ const LOADER_JS: &str = r#"(function() {
 })();
 "#;
 
-async fn configure_db_bridge(config: &ServerConfig) -> SharedDbBridge {
+/// Open the database named by `--database` / `DATABASE_URL`. A configured
+/// database that cannot be opened stops the start: running on without it
+/// only moves the failure to the first query (issue #9).
+async fn configure_db_bridge(config: &ServerConfig) -> RuntimeResult<SharedDbBridge> {
     let db_bridge: SharedDbBridge = Arc::new(TokioRwLock::new(DbBridge::new()));
 
     if let Some(ref db_url) = config.database_url {
@@ -434,16 +437,19 @@ async fn configure_db_bridge(config: &ServerConfig) -> SharedDbBridge {
         let mut bridge = db_bridge.write().await;
         match bridge.configure(db_config).await {
             Ok(()) => info!("Database connection pool initialized"),
-            Err(e) => warn!(
-                "Failed to initialize database: {}. Database features will be unavailable.",
-                e
-            ),
+            Err(e) => {
+                return Err(RuntimeError::config(format!(
+                    "Failed to open the database {}: {}",
+                    mask_db_url(db_url),
+                    e
+                )));
+            }
         }
     } else {
         info!("No DATABASE_URL configured. Database features disabled.");
     }
 
-    db_bridge
+    Ok(db_bridge)
 }
 
 /// Start the HTTP server with the given WASM module
@@ -455,7 +461,7 @@ pub async fn start_server(wasm_path: PathBuf, mut config: ServerConfig) -> Runti
     let router = crate::router::create_shared_router();
 
     // Configure database bridge
-    let db_bridge = configure_db_bridge(&config).await;
+    let db_bridge = configure_db_bridge(&config).await?;
 
     // Load WASM module with database bridge and memory limit
     let wasm = crate::wasm::create_shared_instance_with_config(
@@ -638,10 +644,15 @@ pub async fn start_server(wasm_path: PathBuf, mut config: ServerConfig) -> Runti
         .await
         .map_err(|e| RuntimeError::server(format!("Failed to bind to {}: {}", addr, e)))?;
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .map_err(|e| RuntimeError::server(format!("Server error: {}", e)))?;
+    // Connect info gives handlers the peer address (`req.ip()`, rate-limit
+    // keys) for clients that connect directly.
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .map_err(|e| RuntimeError::server(format!("Server error: {}", e)))?;
 
     info!("Server shut down gracefully");
     Ok(())
@@ -831,9 +842,10 @@ async fn serve_islands_manifest(State(state): State<AppState>) -> Response {
             Response::builder()
                 .status(StatusCode::INTERNAL_SERVER_ERROR)
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    r#"{"error":"Failed to generate islands manifest"}"#,
-                ))
+                .body(Body::from(error_envelope(
+                    "INTERNAL_ERROR",
+                    "Failed to generate islands manifest",
+                )))
                 .expect("response builder")
         }
     }
@@ -955,6 +967,7 @@ async fn serve_manifest_artifact(absolute_path: PathBuf, content_type: String) -
 /// per request (~50 ns).
 async fn handle_request(
     State(state): State<AppState>,
+    connect_info: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     ws_upgrade: Option<WebSocketUpgrade>,
     method: Method,
     uri: Uri,
@@ -995,8 +1008,17 @@ async fn handle_request(
             (None, None, None, None, None)
         };
 
-    let response =
-        handle_request_inner(State(state), ws_upgrade, method, uri, headers, body_bytes).await;
+    let peer_addr = connect_info.map(|axum::extract::ConnectInfo(addr)| addr.ip().to_string());
+    let response = handle_request_inner(
+        State(state),
+        ws_upgrade,
+        method,
+        uri,
+        headers,
+        body_bytes,
+        peer_addr,
+    )
+    .await;
 
     if let (Some(pq), Some(m), Some(hs), Some(body)) =
         (path_and_query, method_str, header_pairs, body_snapshot)
@@ -1028,6 +1050,9 @@ async fn handle_request_inner(
     // is derived below via `from_utf8_lossy`, matching prior semantics for
     // text handlers.
     body_bytes: Bytes,
+    // The connected peer's IP address (`req.ip()` when no forwarding header
+    // names the client).
+    peer_addr: Option<String>,
 ) -> Response {
     let body: String = String::from_utf8_lossy(&body_bytes).into_owned();
     let path = uri.path();
@@ -1045,7 +1070,11 @@ async fn handle_request_inner(
         Method::HEAD => HttpMethod::HEAD,
         Method::OPTIONS => HttpMethod::OPTIONS,
         _ => {
-            return (StatusCode::METHOD_NOT_ALLOWED, "Method not allowed").into_response();
+            return error_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "METHOD_NOT_ALLOWED",
+                "Method not allowed",
+            );
         }
     };
 
@@ -1054,7 +1083,7 @@ async fn handle_request_inner(
         Some(result) => result,
         None => {
             debug!("No route found for {} {}", method, path);
-            return (StatusCode::NOT_FOUND, "Not Found").into_response();
+            return error_response(StatusCode::NOT_FOUND, "NOT_FOUND", "Resource not found");
         }
     };
 
@@ -1078,7 +1107,10 @@ async fn handle_request_inner(
             return Response::builder()
                 .status(StatusCode::UNAUTHORIZED)
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"ok":false,"error":"Unauthorized"}"#))
+                .body(Body::from(error_envelope(
+                    "AUTH_ERROR",
+                    "Authentication required",
+                )))
                 .expect("response builder");
         }
 
@@ -1101,13 +1133,16 @@ async fn handle_request_inner(
                 return Response::builder()
                     .status(StatusCode::FORBIDDEN)
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"ok":false,"error":"Forbidden"}"#))
+                    .body(Body::from(error_envelope(
+                        "PERMISSION_DENIED",
+                        "Access denied",
+                    )))
                     .expect("response builder");
             }
         }
     }
 
-    // CSRF protection for session-authenticated mutating requests.
+    // CSRF protection for mutating requests (AUT-32).
     if let Some(rejection) = csrf_failure(
         &method,
         &headers,
@@ -1153,6 +1188,7 @@ async fn handle_request_inner(
         body_bytes: Some(body_bytes.to_vec()),
         params,
         query: query_params,
+        peer_addr,
     };
     debug!(
         "handle_request: RequestContext params: {:?}",
@@ -1278,13 +1314,15 @@ async fn handle_request_inner(
 
             // If a global error handler is registered via
             // `_http_set_global_error_handler`, invoke it before falling back
-            // to the default 500. The error message is forwarded in the
-            // `X-Clean-Error` request header so the handler can read it via
-            // `_req_header`.
+            // to the default 500. The handler reads `err.message` from the
+            // `X-Clean-Error` request header (via `_req_header`). That text
+            // can reach the client (`"internal: " + err.message`), so it is
+            // the generic message: the trap kind and WASM backtrace were
+            // logged above and stay on the server.
             if let (Some(handler_name), Some(mut err_ctx), Some(err_auth)) =
                 (global_error_handler, err_ctx_clone, err_auth_clone)
             {
-                let error_message = e.to_string();
+                let error_message = client_error_message(&e);
                 err_ctx
                     .headers
                     .push(("X-Clean-Error".to_string(), error_message.clone()));
@@ -1318,6 +1356,16 @@ async fn handle_request_inner(
                 .body(Body::from(http_err.to_json().to_string()))
                 .expect("response builder")
         }
+    }
+}
+
+/// The text a client may see for a failed handler: the route message for a
+/// missing route, the generic internal-error message for everything else.
+/// Trap details and backtraces are only logged.
+fn client_error_message(err: &RuntimeError) -> String {
+    match err {
+        RuntimeError::Route { message } => message.clone(),
+        _ => crate::error::INTERNAL_ERROR_MESSAGE.to_string(),
     }
 }
 
@@ -1417,14 +1465,26 @@ fn keep_session_cookie_alive(
     }
 }
 
-/// CSRF protection (AUTH-S006 / AUTH-S007, frame.auth `csrf: enabled`, on
-/// by default). A POST / PUT / PATCH / DELETE request authenticated by the
-/// session cookie must carry the session's CSRF token, in the `X-CSRF-Token`
-/// header or as the `_csrf` field of a form body (the hidden input frame.ui
-/// adds to non-GET forms). Requests without a session cookie and
-/// bearer-token (JWT) requests are exempt: their credentials are not
-/// attached by the browser to a cross-site request. Returns the 403 response
-/// for a request that fails the check.
+/// CSRF protection (AUTH-S006 / AUTH-S007, decision AUT-32; frame.auth
+/// `csrf: enabled`, on by default) for POST / PUT / PATCH / DELETE.
+///
+/// The token comes in the `X-CSRF-Token` header or the `_csrf` form field
+/// (the hidden input frame.ui adds to non-GET forms) and must equal the
+/// client's token, compared in constant time:
+///
+/// - a request with a live session cookie: the session's token or the
+///   client's `cl_csrf` cookie token;
+/// - a request without a session that carries the `cl_csrf` cookie: that
+///   cookie's token (double submit) — anonymous forms such as login and
+///   register are checked too;
+/// - a request without a session and without the cookie is refused when a
+///   browser marks it cross-site (`Sec-Fetch-Site`, or an `Origin` that is
+///   not this host): it cannot hold a token. Same-origin requests and
+///   clients that are not browsers (webhooks, API clients) pass.
+///
+/// `Authorization: Bearer` requests are exempt: a browser never attaches
+/// that header to a cross-site request. Returns the 403 response for a
+/// request that fails the check.
 fn csrf_failure(
     method: &Method,
     headers: &HeaderMap,
@@ -1438,38 +1498,116 @@ fn csrf_failure(
     ) {
         return None;
     }
-    let session_id = auth?.session_id.as_deref()?;
-    let expected = {
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim_start().to_ascii_lowercase().starts_with("bearer "));
+    if bearer {
+        return None;
+    }
+    let session_id = auth.and_then(|a| a.session_id.as_deref());
+    let session_token = {
         let store = wasm.session_store().read().expect("store lock poisoned");
         if !store.csrf_enabled() {
             return None;
         }
-        store.get_csrf(session_id)
+        session_id.and_then(|id| store.get_csrf(id))
     };
+    let cookie_token = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(crate::session::csrf_token_from_cookie_header);
+
+    if session_id.is_none() && cookie_token.is_none() {
+        if !is_cross_site_browser_request(headers) {
+            return None;
+        }
+        debug!("CSRF: cross-site request without a CSRF cookie refused");
+        return Some(csrf_rejection());
+    }
+
     let provided = headers
         .get("x-csrf-token")
         .and_then(|v| v.to_str().ok())
         .map(|v| v.trim().to_string())
         .or_else(|| csrf_form_field(headers, body));
-    let valid = match (expected, provided) {
-        (Some(expected), Some(provided)) => {
-            !expected.is_empty() && constant_time_eq(expected.as_bytes(), provided.as_bytes())
-        }
-        _ => false,
-    };
+    let valid = provided.is_some_and(|provided| {
+        [session_token, cookie_token]
+            .into_iter()
+            .flatten()
+            .filter(|expected| !expected.is_empty())
+            .any(|expected| constant_time_eq(expected.as_bytes(), provided.as_bytes()))
+    });
     if valid {
         return None;
     }
-    debug!("CSRF token missing or invalid for session {}", session_id);
-    Some(
-        Response::builder()
-            .status(StatusCode::FORBIDDEN)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                r#"{"ok":false,"err":{"code":"CSRF_FAIL","message":"CSRF token missing or invalid"}}"#,
-            ))
-            .expect("response builder"),
-    )
+    debug!(
+        "CSRF token missing or invalid ({})",
+        session_id.map_or("no session".to_string(), |id| format!("session {}", id))
+    );
+    Some(csrf_rejection())
+}
+
+/// An error answer with the SRV-I002 envelope.
+fn error_response(status: StatusCode, code: &str, message: &str) -> Response {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(error_envelope(code, message)))
+        .expect("response builder")
+}
+
+/// The 403 answer of a request that fails the CSRF check.
+fn csrf_rejection() -> Response {
+    Response::builder()
+        .status(StatusCode::FORBIDDEN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(error_envelope(
+            "CSRF_FAIL",
+            "CSRF token missing or invalid",
+        )))
+        .expect("response builder")
+}
+
+/// Whether a browser marks the request as coming from another site:
+/// `Sec-Fetch-Site: cross-site` / `same-site`, or (for browsers without
+/// fetch metadata) an `Origin` whose host is not the request's host.
+/// Requests without either header (non-browser clients) are not.
+fn is_cross_site_browser_request(headers: &HeaderMap) -> bool {
+    let text = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.trim().to_ascii_lowercase())
+    };
+    if let Some(site) = text("sec-fetch-site") {
+        return site == "cross-site" || site == "same-site";
+    }
+    let Some(origin) = text("origin") else {
+        return false;
+    };
+    let Some(host) = text("x-forwarded-host")
+        .and_then(|h| h.split(',').next().map(|h| h.trim().to_string()))
+        .or_else(|| text("host"))
+    else {
+        return true;
+    };
+    let origin_host = origin
+        .split_once("://")
+        .map(|(scheme, rest)| {
+            let authority = rest.split('/').next().unwrap_or("");
+            match (scheme, authority.rsplit_once(':')) {
+                ("http", Some((h, "80"))) | ("https", Some((h, "443"))) => h.to_string(),
+                _ => authority.to_string(),
+            }
+        })
+        .unwrap_or_default();
+    let host = match host.rsplit_once(':') {
+        Some((h, "80")) | Some((h, "443")) => h.to_string(),
+        _ => host,
+    };
+    origin_host != host
 }
 
 /// The `_csrf` field of an `application/x-www-form-urlencoded` or
@@ -1867,6 +2005,80 @@ mod tests {
             .unwrap()
             .set_csrf_enabled(false);
         assert_eq!(fails(Method::POST, &none, "", Some(&auth)), None);
+    }
+
+    /// Decision AUT-32 (issue #35): anonymous unsafe requests are checked
+    /// too — against the `cl_csrf` cookie token (double submit) — and a
+    /// cross-site browser request without the cookie is refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn anonymous_mutations_are_checked_against_the_csrf_cookie() {
+        let wasm = csrf_app();
+        let fails = |headers: &HeaderMap, body: &str, auth: Option<&AuthContext>| {
+            csrf_failure(&Method::POST, headers, body.as_bytes(), auth, &wasm).map(|r| r.status())
+        };
+        let name = |n: &'static str| header::HeaderName::from_static(n);
+
+        // With the cookie: the token must come along and match.
+        let cookie_only = headers(&[(header::COOKIE, "cl_csrf=abc")]);
+        assert_eq!(fails(&cookie_only, "", None), Some(StatusCode::FORBIDDEN));
+        let with_header = headers(&[
+            (header::COOKIE, "theme=dark; cl_csrf=abc"),
+            (name("x-csrf-token"), "abc"),
+        ]);
+        assert_eq!(fails(&with_header, "", None), None);
+        let form = headers(&[
+            (header::COOKIE, "cl_csrf=abc"),
+            (header::CONTENT_TYPE, "application/x-www-form-urlencoded"),
+        ]);
+        assert_eq!(fails(&form, "email=a%40b.c&_csrf=abc", None), None);
+        assert_eq!(
+            fails(&form, "email=a%40b.c&_csrf=abd", None),
+            Some(StatusCode::FORBIDDEN)
+        );
+
+        // Without the cookie: a cross-site browser request cannot hold a
+        // token and is refused; same-origin and non-browser requests pass.
+        let cross_origin = headers(&[
+            (header::ORIGIN, "https://evil.example"),
+            (header::HOST, "app.example"),
+        ]);
+        assert_eq!(fails(&cross_origin, "", None), Some(StatusCode::FORBIDDEN));
+        let cross_fetch = headers(&[(name("sec-fetch-site"), "cross-site")]);
+        assert_eq!(fails(&cross_fetch, "", None), Some(StatusCode::FORBIDDEN));
+        let null_origin = headers(&[(header::ORIGIN, "null"), (header::HOST, "app.example")]);
+        assert_eq!(fails(&null_origin, "", None), Some(StatusCode::FORBIDDEN));
+        let same_origin = headers(&[
+            (header::ORIGIN, "https://app.example"),
+            (header::HOST, "app.example:443"),
+        ]);
+        assert_eq!(fails(&same_origin, "", None), None);
+        let same_fetch = headers(&[(name("sec-fetch-site"), "same-origin")]);
+        assert_eq!(fails(&same_fetch, "", None), None);
+        assert_eq!(fails(&HeaderMap::new(), "", None), None);
+
+        // Bearer-token requests stay exempt, even cross-site.
+        let bearer = headers(&[
+            (header::AUTHORIZATION, "Bearer abc.def.ghi"),
+            (name("sec-fetch-site"), "cross-site"),
+        ]);
+        assert_eq!(fails(&bearer, "", None), None);
+
+        // With a session, the cookie token is accepted as well as the
+        // session's token.
+        let auth = cookie_auth("s1");
+        let session_cookie_token = headers(&[
+            (header::COOKIE, "cl_csrf=abc"),
+            (name("x-csrf-token"), "abc"),
+        ]);
+        assert_eq!(fails(&session_cookie_token, "", Some(&auth)), None);
+
+        // csrf: enabled = false turns the whole check off.
+        wasm.session_store()
+            .write()
+            .unwrap()
+            .set_csrf_enabled(false);
+        assert_eq!(fails(&cross_origin, "", None), None);
+        assert_eq!(fails(&cookie_only, "", None), None);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::mysql::{MySqlConnection, MySqlPool, MySqlPoolOptions, MySqlRow};
 use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
-use sqlx::sqlite::{SqlitePool, SqlitePoolOptions, SqliteRow};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions, SqliteRow};
 use sqlx::{Column, Row, TypeInfo};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -67,7 +67,7 @@ impl DatabaseDriver {
                 .acquire_timeout(Duration::from_millis(config.connection_timeout))
                 .idle_timeout(Duration::from_secs(90))
                 .test_before_acquire(true)
-                .connect(url)
+                .connect_with(sqlite_connect_options(url)?)
                 .await?;
             Ok(Self::Sqlite(pool))
         } else {
@@ -1058,6 +1058,10 @@ pub struct DbBridge {
     transactions: Arc<RwLock<HashMap<String, Transaction>>>,
     /// Pending migration definitions registered by WASM at startup via `_db_register_migration`
     pending_migrations: Arc<RwLock<Vec<MigrationEntry>>>,
+    /// Set when a migration was registered and not yet applied. The next
+    /// statement applies the registered migrations first, so code in
+    /// `start:` already sees the tables its `migrate` blocks create.
+    migrations_unapplied: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Database configuration
@@ -1203,6 +1207,18 @@ impl DbBridge {
             config: Arc::new(RwLock::new(None)),
             transactions: Arc::new(RwLock::new(HashMap::new())),
             pending_migrations: Arc::new(RwLock::new(Vec::new())),
+            migrations_unapplied: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    /// Apply registered migrations that have not run yet, before a statement
+    /// runs. A failure is logged; the statement then reports its own error.
+    async fn apply_registered_migrations(&self) {
+        use std::sync::atomic::Ordering;
+        if self.migrations_unapplied.swap(false, Ordering::SeqCst) {
+            if let Err(e) = self.run_pending_migrations().await {
+                tracing::error!("Migration runner failed: {}", e);
+            }
         }
     }
 
@@ -1269,6 +1285,7 @@ impl DbBridge {
     /// the rest of its request and passes it to [`DbBridge::call_in`] so the
     /// statements it runs join the transaction.
     pub async fn begin_transaction(&self) -> Result<OpenTransaction> {
+        self.apply_registered_migrations().await;
         self.get_driver().await?.begin().await
     }
 
@@ -1280,6 +1297,21 @@ impl DbBridge {
         params: Value,
         tx: Option<&mut OpenTransaction>,
     ) -> Result<Value> {
+        // Statements outside a transaction first apply migrations registered
+        // since the last statement (a transaction was opened after they ran).
+        if tx.is_none()
+            && matches!(
+                function,
+                "query"
+                    | "execute"
+                    | "paginate"
+                    | "cursor_page"
+                    | "transaction_begin"
+                    | "valid_field"
+            )
+        {
+            self.apply_registered_migrations().await;
+        }
         match function {
             "query" => self.query(params, tx).await,
             "execute" => self.execute(params, tx).await,
@@ -1344,6 +1376,8 @@ impl DbBridge {
             up_sql,
             down_sql,
         });
+        self.migrations_unapplied
+            .store(true, std::sync::atomic::Ordering::SeqCst);
 
         Ok(json!({ "ok": true, "data": null }))
     }
@@ -3109,6 +3143,23 @@ fn statement_after_with(upper: &str) -> &str {
     ""
 }
 
+/// Connection options for a `sqlite:` URL. The database file is created
+/// when it does not exist yet (`sqlite://app.db`, as `--help` shows), unless
+/// the URL chooses an open mode itself (`?mode=ro`, `?mode=rw`, ...).
+pub fn sqlite_connect_options(url: &str) -> Result<SqliteConnectOptions> {
+    use std::str::FromStr;
+    let options = SqliteConnectOptions::from_str(url)?;
+    let query = url.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let explicit_mode = query
+        .split('&')
+        .any(|pair| pair.split('=').next() == Some("mode"));
+    Ok(if explicit_mode {
+        options
+    } else {
+        options.create_if_missing(true)
+    })
+}
+
 // ============================================================================
 // TESTS
 // ============================================================================
@@ -3121,6 +3172,42 @@ mod tests {
 
     static TEST_DB_MUTEX: once_cell::sync::Lazy<Arc<AsyncMutex<()>>> =
         once_cell::sync::Lazy::new(|| Arc::new(AsyncMutex::new(())));
+
+    /// Issue #9: `sqlite://file.db` (the form `--help` shows) creates the
+    /// database file on first run instead of failing with "unable to open
+    /// database file".
+    #[tokio::test]
+    async fn sqlite_file_url_creates_the_database_file() {
+        let dir = tempfile::tempdir().unwrap();
+        for (i, form) in ["sqlite://{}", "sqlite:{}"].iter().enumerate() {
+            let path = dir.path().join(format!("notes{i}.db"));
+            assert!(!path.exists());
+            let url = form.replace("{}", path.to_str().unwrap());
+            let config = DbConfig {
+                database_url: url.clone(),
+                max_connections: 2,
+                min_connections: 1,
+                connection_timeout: 5000,
+                query_timeout: 5000,
+            };
+            DatabaseDriver::connect(&url, &config)
+                .await
+                .unwrap_or_else(|e| panic!("{url}: {e}"));
+            assert!(path.exists(), "{url} must create the file");
+        }
+        // An explicit open mode is respected: read-only never creates.
+        let ro = dir.path().join("ro.db");
+        let url = format!("sqlite://{}?mode=ro", ro.to_str().unwrap());
+        let config = DbConfig {
+            database_url: url.clone(),
+            max_connections: 1,
+            min_connections: 0,
+            connection_timeout: 2000,
+            query_timeout: 2000,
+        };
+        assert!(DatabaseDriver::connect(&url, &config).await.is_err());
+        assert!(!ro.exists());
+    }
 
     #[test]
     fn write_statements_include_ctes_that_end_in_a_write() {
@@ -4164,6 +4251,40 @@ mod frame_data_bridge_tests {
             "SQL should add the age column: {}",
             sql
         );
+    }
+
+    /// Issue #28: `migrate` blocks are registered at the top of `_start`; a
+    /// query in `start:` must already see their tables, so the first
+    /// statement after a registration applies the pending migrations.
+    #[tokio::test]
+    async fn first_statement_after_registration_applies_migrations() {
+        let mut bridge = setup_test_db_new().await;
+        for (name, up) in [
+            ("001_create_notes", "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)"),
+            ("002_index_notes", "CREATE INDEX idx_notes_body ON notes (body)"),
+        ] {
+            bridge
+                .call(
+                    "register_migration",
+                    json!({"name": name, "up_sql": up, "down_sql": "SELECT 1"}),
+                )
+                .await
+                .unwrap();
+        }
+        let result = bridge
+            .call(
+                "query",
+                json!({
+                    "sql": "SELECT name FROM sqlite_master WHERE name IN ('notes', 'idx_notes_body') ORDER BY name",
+                    "params": []
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["data"]["count"], 2, "{result}");
+        // Running the startup pass afterwards changes nothing.
+        bridge.run_pending_migrations().await.unwrap();
     }
 
     #[tokio::test]

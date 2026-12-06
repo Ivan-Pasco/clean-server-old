@@ -97,6 +97,7 @@ fn request() -> RequestContext {
         body_bytes: None,
         params: HashMap::new(),
         query: HashMap::new(),
+        peer_addr: None,
     }
 }
 

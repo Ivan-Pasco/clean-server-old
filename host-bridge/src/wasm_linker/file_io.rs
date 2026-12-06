@@ -30,6 +30,23 @@ const FS_WRITE_ERR_INVALID_PATH: i32 = 3;
 const FS_WRITE_ERR_PARENT_NOT_DIR: i32 = 4;
 const FS_WRITE_ERR_IO: i32 = 5;
 
+/// Env var holding the per-call write-size cap in megabytes (STORAGE-H003).
+pub const STORAGE_MAX_WRITE_MB_ENV: &str = "FRAME_STORAGE_MAX_WRITE_MB";
+
+/// Default per-call write-size cap: 200 MB (STORAGE-H003).
+pub const DEFAULT_STORAGE_MAX_WRITE_BYTES: usize = 200 * 1024 * 1024;
+
+/// The per-call write-size cap in bytes: `FRAME_STORAGE_MAX_WRITE_MB` when it
+/// holds a positive whole number, else 200 MB.
+pub fn storage_max_write_bytes() -> usize {
+    std::env::var(STORAGE_MAX_WRITE_MB_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|mb| *mb > 0)
+        .map(|mb| mb.saturating_mul(1024 * 1024))
+        .unwrap_or(DEFAULT_STORAGE_MAX_WRITE_BYTES)
+}
+
 /// Hard-blocked path prefixes — refused regardless of the storage root.
 const FS_WRITE_BLOCKED_PREFIXES: &[&str] = &["/proc", "/sys", "/dev"];
 
@@ -674,6 +691,15 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
                 Err(_) => return FS_WRITE_ERR_IO,
             };
             let payload_len = u32::from_le_bytes(len_bytes) as usize;
+            let cap = storage_max_write_bytes();
+            if payload_len > cap {
+                error!(
+                    "_fs_write_bytes: refused {} bytes for '{}': over the {} byte write cap \
+                     ({})",
+                    payload_len, path, cap, STORAGE_MAX_WRITE_MB_ENV
+                );
+                return FS_WRITE_ERR_IO;
+            }
             let start = base + 4;
             let end = start + payload_len;
             if end > data.len() {

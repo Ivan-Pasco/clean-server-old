@@ -121,6 +121,58 @@ fn check_bridge_permission(caller: &Caller<'_, WasmState>, func_name: &str) -> b
     caller.data().permission_gate.check(func_name)
 }
 
+/// The result of a host function returning a string that failed: the null
+/// string pointer. It reads as `""`; the compiler checks for it to raise
+/// the failure `onError` handles (HOST_BRIDGE.md, decision ERR-13).
+const HOST_FAILURE: i32 = 0;
+
+/// The CSRF token of the client making the current request (see
+/// `_session_get_csrf`). Mints a cookie token, and queues its `Set-Cookie`,
+/// at most once per request.
+fn client_csrf_token(state: &mut WasmState) -> String {
+    if let Some(session_id) = current_session_id(state) {
+        let store = state
+            .session_store
+            .read()
+            .expect("session store lock poisoned");
+        if let Some(token) = store.get_csrf(&session_id).filter(|t| !t.is_empty()) {
+            return token;
+        }
+    }
+    let from_cookie = state.request_context.as_ref().and_then(|ctx| {
+        ctx.headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+            .find_map(|(_, v)| crate::session::csrf_token_from_cookie_header(v))
+    });
+    if let Some(token) = from_cookie {
+        return token;
+    }
+    let prefix = format!("{}=", crate::session::CSRF_COOKIE_NAME);
+    let minted = state.pending_headers.iter().find_map(|(name, value)| {
+        if !name.eq_ignore_ascii_case("set-cookie") {
+            return None;
+        }
+        value
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.split(';').next())
+            .map(str::to_string)
+    });
+    if let Some(token) = minted {
+        return token;
+    }
+    let token = crate::session::new_csrf_token();
+    let cookie = state
+        .session_store
+        .read()
+        .expect("session store lock poisoned")
+        .format_csrf_cookie(&token);
+    state
+        .pending_headers
+        .push(("Set-Cookie".to_string(), cookie));
+    token
+}
+
 /// Resolve the active session id for the current request: the auth context
 /// first, then a session created earlier in this request, then the session
 /// cookie under the application's configured cookie name. Used by every
@@ -996,6 +1048,8 @@ fn register_request_context_functions(linker: &mut Linker<WasmState>) -> Runtime
                                         .find(|(k, _)| k.to_lowercase() == "x-real-ip")
                                         .map(|(_, v)| v.clone())
                                 })
+                                // A direct connection: the peer address.
+                                .or_else(|| ctx.peer_addr.clone())
                         })
                         .unwrap_or_else(|| "unknown".to_string())
                 };
@@ -1479,27 +1533,19 @@ fn register_session_management_functions(linker: &mut Linker<WasmState>) -> Runt
         )
         .map_err(|e| RuntimeError::wasm(format!("Failed to define _session_set_csrf: {}", e)))?;
 
-    // _session_get_csrf - Get CSRF token for the current session
-    // Returns: pointer to CSRF token string (or empty if none)
+    // _session_get_csrf - The CSRF token for the current client (AUT-32).
+    // With a session that holds a token: the session's token. Otherwise the
+    // token of the client's `cl_csrf` cookie; a client without one gets a new
+    // token and a `Set-Cookie` for it on this response. frame.ui renders the
+    // result into the hidden `_csrf` input of every non-GET form, so forms
+    // served to visitors without a session are protected too.
+    // Returns: pointer to the CSRF token string
     linker
         .func_wrap(
             "env",
             "_session_get_csrf",
             |mut caller: Caller<'_, WasmState>| -> i32 {
-                // Get current session ID from auth context or cookie
-                let session_id = current_session_id(caller.data());
-
-                let session_id = match session_id {
-                    Some(id) => id,
-                    None => {
-                        debug!("_session_get_csrf: No active session");
-                        return write_string_to_caller(&mut caller, "");
-                    }
-                };
-
-                let session_store = caller.data().session_store.clone();
-                let store = session_store.read().expect("session store lock poisoned");
-                let token = store.get_csrf(&session_id).unwrap_or_default();
+                let token = client_csrf_token(caller.data_mut());
                 write_string_to_caller(&mut caller, &token)
             },
         )
@@ -4832,6 +4878,7 @@ fn register_test_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()> 
                 body,
                 params: path_params,
                 query,
+                peer_addr: None,
             });
             state.pending_status = None;
             state.pending_body = None;
@@ -5092,6 +5139,8 @@ fn register_browser_stub_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
 
     // ── iframe Communication stubs (FEXT-3) ────────────────────────────────
 
+    // (selector, message, target origin) -> 1 when posted; a server has no
+    // iframe, so nothing is posted.
     register_bridge_fn!(linker, "_ui_iframe_send", |_caller: Caller<
         '_,
         WasmState,
@@ -5099,7 +5148,9 @@ fn register_browser_stub_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
                                                     _sel_ptr: i32,
                                                     _sel_len: i32,
                                                     _msg_ptr: i32,
-                                                    _msg_len: i32|
+                                                    _msg_len: i32,
+                                                    _origin_ptr: i32,
+                                                    _origin_len: i32|
      -> i32 { 0 });
 
     register_bridge_fn!(linker, "_ui_iframe_on_message", |_caller: Caller<
@@ -5770,7 +5821,8 @@ fn register_jobs_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()> 
 
     // -----------------------------------------------------------------------
     // _job_cancel — cancel a pending job
-    // Signature: (id_ptr, id_len) -> i32  (0 = ok / cancelled, -1 = not found / not pending)
+    // Signature: (id_ptr, id_len) -> i32 boolean (1 = cancelled, 0 = not found /
+    // not pending), as frame.jobs declares `queue.cancel` -> boolean.
     // -----------------------------------------------------------------------
     register_bridge_fn!(linker, "_job_cancel", |mut caller: Caller<
         '_,
@@ -5783,7 +5835,7 @@ fn register_jobs_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()> 
             Some(s) => s,
             None => {
                 error!("_job_cancel: failed to read job id");
-                return -1;
+                return 0;
             }
         };
 
@@ -5792,7 +5844,7 @@ fn register_jobs_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()> 
             tokio::runtime::Handle::current().block_on(jobs::cancel_job(&jobs_state, &job_id))
         });
 
-        if cancelled { 0 } else { -1 }
+        i32::from(cancelled)
     });
 
     // -----------------------------------------------------------------------
@@ -6416,9 +6468,15 @@ fn register_locale_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()
             locale_arg
         };
 
-        let (decimals, use_grouping) = locale::parse_number_options(&options);
-        let result = locale::format_number(value, &effective_locale, decimals, use_grouping);
-        write_string_to_caller(&mut caller, &result)
+        // An unknown locale or a bad option is a failure (LOC-14): the null
+        // string pointer, as for every host function that fails.
+        match locale::format_number_checked(value, &effective_locale, &options) {
+            Ok(result) => write_string_to_caller(&mut caller, &result),
+            Err(e) => {
+                error!("_i18n_format_number: {}", e);
+                HOST_FAILURE
+            }
+        }
     });
 
     // -----------------------------------------------------------------------
@@ -6439,7 +6497,7 @@ fn register_locale_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()
             Some(s) if !s.is_empty() => s,
             _ => {
                 error!("_i18n_format_currency: empty currency code");
-                return write_string_to_caller(&mut caller, "");
+                return HOST_FAILURE;
             }
         };
         let locale_arg = read_raw_string(&mut caller, locale_ptr, locale_len).unwrap_or_default();
@@ -6450,8 +6508,14 @@ fn register_locale_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()
             locale_arg
         };
 
-        let result = locale::format_currency(value, &currency, &effective_locale);
-        write_string_to_caller(&mut caller, &result)
+        // An unknown currency code or locale is a failure (LOC-15).
+        match locale::format_currency_checked(value, &currency, &effective_locale) {
+            Ok(result) => write_string_to_caller(&mut caller, &result),
+            Err(e) => {
+                error!("_i18n_format_currency: {}", e);
+                HOST_FAILURE
+            }
+        }
     });
 
     // -----------------------------------------------------------------------
@@ -6628,6 +6692,51 @@ fn register_dot_aliases(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
 
 #[cfg(test)]
 mod tests {
+
+    /// Decision AUT-32 (issue #35): a visitor without a session gets a CSRF
+    /// token too, kept in the `cl_csrf` cookie.
+    #[test]
+    fn csrf_token_for_a_visitor_without_a_session_is_kept_in_a_cookie() {
+        let request = |cookie: Option<&str>| crate::wasm::RequestContext {
+            method: "GET".to_string(),
+            path: "/register".to_string(),
+            headers: cookie
+                .map(|c| vec![("Cookie".to_string(), c.to_string())])
+                .unwrap_or_default(),
+            body: String::new(),
+            body_bytes: None,
+            params: std::collections::HashMap::new(),
+            query: std::collections::HashMap::new(),
+            peer_addr: None,
+        };
+
+        // First visit: a new token and a Set-Cookie for it, once per request.
+        let mut state = WasmState::new(std::sync::Arc::new(crate::router::Router::new()));
+        state.set_request(request(None));
+        let token = client_csrf_token(&mut state);
+        assert_eq!(token.len(), 64);
+        assert_eq!(client_csrf_token(&mut state), token);
+        let cookies: Vec<&String> = state
+            .pending_headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(cookies.len(), 1);
+        assert!(
+            cookies[0].starts_with(&format!("cl_csrf={};", token)),
+            "{}",
+            cookies[0]
+        );
+        assert!(cookies[0].contains("SameSite=Lax"), "{}", cookies[0]);
+        assert!(cookies[0].contains("HttpOnly"), "{}", cookies[0]);
+
+        // Later visits send the cookie: the same token, no new cookie.
+        let mut again = WasmState::new(std::sync::Arc::new(crate::router::Router::new()));
+        again.set_request(request(Some("theme=dark; cl_csrf=abc123")));
+        assert_eq!(client_csrf_token(&mut again), "abc123");
+        assert!(again.pending_headers.is_empty());
+    }
     use super::*;
 
     #[test]

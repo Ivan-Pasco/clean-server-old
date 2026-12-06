@@ -564,9 +564,233 @@ pub fn parse_number_options(options_json: &str) -> (i32, bool) {
     (decimals, use_grouping)
 }
 
+/// `style` of `locale.formatNumber` options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NumberStyle {
+    Decimal,
+    /// The value times 100 with the locale's percent sign (`0.5` → `50%`).
+    Percent,
+}
+
+/// Checked `locale.formatNumber` options (LOC-14).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NumberOptions {
+    pub style: NumberStyle,
+    pub min_fraction_digits: usize,
+    pub max_fraction_digits: usize,
+    pub use_grouping: bool,
+}
+
+/// Read `locale.formatNumber` options (JSON object text; `""` = none).
+/// Keys: `style` (`"decimal"` / `"percent"`), `minimumFractionDigits` and
+/// `maximumFractionDigits` (whole numbers 0–20, minimum ≤ maximum) and
+/// `useGrouping` (boolean). Any other key or a bad value is an error.
+/// Without fraction digits a decimal has 2 and a percent 0.
+pub fn parse_number_options_checked(options_json: &str) -> Result<NumberOptions, String> {
+    let text = options_json.trim();
+    let obj = if text.is_empty() {
+        serde_json::Map::new()
+    } else {
+        match serde_json::from_str::<serde_json::Value>(text) {
+            Ok(serde_json::Value::Object(map)) => map,
+            _ => return Err(format!("options must be a JSON object, got `{}`", text)),
+        }
+    };
+    let mut style = NumberStyle::Decimal;
+    let mut min = None;
+    let mut max = None;
+    let mut use_grouping = true;
+    for (key, value) in &obj {
+        match key.as_str() {
+            "style" => {
+                style = match value.as_str() {
+                    Some("decimal") => NumberStyle::Decimal,
+                    Some("percent") => NumberStyle::Percent,
+                    _ => {
+                        return Err(format!(
+                            "style must be \"decimal\" or \"percent\", got {}",
+                            value
+                        ));
+                    }
+                };
+            }
+            "minimumFractionDigits" | "maximumFractionDigits" => {
+                let digits =
+                    value.as_u64().filter(|d| *d <= 20).ok_or_else(|| {
+                        format!("{} must be a whole number 0-20, got {}", key, value)
+                    })? as usize;
+                if key == "minimumFractionDigits" {
+                    min = Some(digits);
+                } else {
+                    max = Some(digits);
+                }
+            }
+            "useGrouping" => {
+                use_grouping = value
+                    .as_bool()
+                    .ok_or_else(|| format!("useGrouping must be true or false, got {}", value))?;
+            }
+            other => return Err(format!("unknown option `{}`", other)),
+        }
+    }
+    let default = match style {
+        NumberStyle::Decimal => 2,
+        NumberStyle::Percent => 0,
+    };
+    let (min, max) = match (min, max) {
+        (Some(min), Some(max)) if min > max => {
+            return Err(format!(
+                "minimumFractionDigits ({}) is greater than maximumFractionDigits ({})",
+                min, max
+            ));
+        }
+        (Some(min), Some(max)) => (min, max),
+        (Some(min), None) => (min, min.max(default)),
+        (None, Some(max)) => (max.min(default), max),
+        (None, None) => (default, default),
+    };
+    Ok(NumberOptions {
+        style,
+        min_fraction_digits: min,
+        max_fraction_digits: max,
+        use_grouping,
+    })
+}
+
+/// Format `value` with checked options: rounded to the maximum fraction
+/// digits, trailing zeros dropped down to the minimum; a percent is the
+/// value times 100 with the locale's percent pattern.
+pub fn format_number_with(value: f64, locale: &str, options: &NumberOptions) -> String {
+    let scaled = match options.style {
+        NumberStyle::Decimal => value,
+        NumberStyle::Percent => value * 100.0,
+    };
+    let mut text = format_number(
+        scaled,
+        locale,
+        options.max_fraction_digits as i32,
+        options.use_grouping,
+    );
+    if options.max_fraction_digits > options.min_fraction_digits && scaled.is_finite() {
+        let decimal = number_format_for(locale).decimal;
+        if let Some(pos) = text.rfind(decimal) {
+            let keep = pos + decimal.len_utf8() + options.min_fraction_digits;
+            while text.len() > keep && text.ends_with('0') {
+                text.pop();
+            }
+            if text.ends_with(decimal) {
+                text.pop();
+            }
+        }
+    }
+    match options.style {
+        NumberStyle::Decimal => text,
+        NumberStyle::Percent => percent_pattern(locale, &text),
+    }
+}
+
+/// CLDR percent patterns: `50%`, `50 %` (no-break space), `50 %` (narrow
+/// no-break space, French) or `%50` (Turkish).
+fn percent_pattern(locale: &str, number: &str) -> String {
+    let primary = locale.split('-').next().unwrap_or(locale).to_lowercase();
+    match primary.as_str() {
+        "fr" => format!("{}\u{202F}%", number),
+        "de" | "es" | "ru" | "uk" | "be" | "cs" | "sk" | "sv" | "da" | "nb" | "no" | "fi"
+        | "bg" | "ro" | "lt" | "lv" | "et" | "sl" | "hr" | "sr" | "el" => {
+            format!("{}\u{00A0}%", number)
+        }
+        "tr" => format!("%{}", number),
+        _ => format!("{}%", number),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Locale tags
+// ---------------------------------------------------------------------------
+
+/// ISO 639-1 language codes, plus the three-letter languages CLDR uses
+/// without a two-letter code.
+const LANGUAGES: &str = "aa ab ae af ak am an ar as av ay az ba be bg bh bi bm bn bo br bs ca \
+ce ch co cr cs cu cv cy da de dv dz ee el en eo es et eu fa ff fi fj fo fr fy ga gd gl gn gu gv \
+ha he hi ho hr ht hu hy hz ia id ie ig ii ik io is it iu ja jv ka kg ki kj kk kl km kn ko kr ks \
+ku kv kw ky la lb lg li ln lo lt lu lv mg mh mi mk ml mn mr ms mt my na nb nd ne ng nl nn no nr \
+nv ny oc oj om or os pa pi pl ps pt qu rm rn ro ru rw sa sc sd se sg si sk sl sm sn so sq sr ss \
+st su sv sw ta te tg th ti tk tl tn to tr ts tt tw ty ug uk ur uz ve vi vo wa wo xh yi yo za zh \
+zu fil haw yue gsw ast ckb";
+
+/// ISO 3166-1 alpha-2 region codes.
+const REGIONS: &str = "AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI \
+BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ \
+DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ \
+GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN \
+KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS \
+MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT \
+PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF \
+TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM \
+ZW";
+
+/// The region subtag of a locale tag, upper case (`""` when there is none).
+fn locale_region(locale: &str) -> String {
+    locale
+        .split('-')
+        .skip(1)
+        .find(|p| p.len() == 2 || (p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit())))
+        .map(|p| p.to_ascii_uppercase())
+        .unwrap_or_default()
+}
+
+/// Check a locale tag: `language[-Script][-REGION]` with a known language
+/// (ISO 639), an optional four-letter script and a known region (ISO 3166
+/// or a three-digit UN M.49 area). `zz-ZZ` is an error, not English.
+pub fn check_locale_tag(tag: &str) -> Result<(), String> {
+    let mut parts = tag.split(['-', '_']);
+    let language = parts.next().unwrap_or("").to_ascii_lowercase();
+    if !LANGUAGES.split_whitespace().any(|l| l == language) {
+        return Err(format!("unknown locale `{}`", tag));
+    }
+    let mut seen_region = false;
+    for (i, part) in parts.enumerate() {
+        let script = i == 0 && part.len() == 4 && part.bytes().all(|b| b.is_ascii_alphabetic());
+        let region = !seen_region
+            && ((part.len() == 2
+                && REGIONS
+                    .split_whitespace()
+                    .any(|r| r.eq_ignore_ascii_case(part)))
+                || (part.len() == 3 && part.bytes().all(|b| b.is_ascii_digit())));
+        if region {
+            seen_region = true;
+        } else if !script {
+            return Err(format!("unknown locale `{}`", tag));
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Currency formatting
 // ---------------------------------------------------------------------------
+
+/// Active ISO 4217 currency codes.
+const CURRENCIES: &str = "AED AFN ALL AMD ANG AOA ARS AUD AWG AZN BAM BBD BDT BGN BHD BIF BMD \
+BND BOB BRL BSD BTN BWP BYN BZD CAD CDF CHF CLP CNY COP CRC CUP CVE CZK DJF DKK DOP DZD EGP ERN \
+ETB EUR FJD FKP GBP GEL GHS GIP GMD GNF GTQ GYD HKD HNL HTG HUF IDR ILS INR IQD IRR ISK JMD JOD \
+JPY KES KGS KHR KMF KPW KRW KWD KYD KZT LAK LBP LKR LRD LSL LYD MAD MDL MGA MKD MMK MNT MOP MRU \
+MUR MVR MWK MXN MYR MZN NAD NGN NIO NOK NPR NZD OMR PAB PEN PGK PHP PKR PLN PYG QAR RON RSD RUB \
+RWF SAR SBD SCR SDG SEK SGD SHP SLE SLL SOS SRD SSP STN SVC SYP SZL THB TJS TMT TND TOP TRY TTD \
+TWD TZS UAH UGX USD UYU UZS VES VND VUV WST XAF XCD XCG XOF XPF YER ZAR ZMW ZWG ZWL";
+
+/// Check a currency code against ISO 4217 (any case).
+pub fn check_currency_code(code: &str) -> Result<(), String> {
+    if code.len() == 3
+        && CURRENCIES
+            .split_whitespace()
+            .any(|c| c.eq_ignore_ascii_case(code))
+    {
+        Ok(())
+    } else {
+        Err(format!("unknown currency code `{}`", code))
+    }
+}
 
 fn currency_symbol(code: &str, locale: &str) -> String {
     let upper = code.to_uppercase();
@@ -615,22 +839,70 @@ fn currency_symbol(code: &str, locale: &str) -> String {
     }
 }
 
+/// Where a locale puts the currency sign (CLDR currency patterns).
+enum CurrencyPlacement {
+    /// `$1,299.00`
+    Before,
+    /// `€ 1.299,00` (no-break space)
+    BeforeSpaced,
+    /// `1.299,00 €` (no-break space before the sign)
+    AfterSpaced,
+}
+
+fn currency_placement(locale: &str) -> CurrencyPlacement {
+    let primary = locale.split('-').next().unwrap_or(locale).to_lowercase();
+    let region = locale_region(locale);
+    match primary.as_str() {
+        "de" if matches!(region.as_str(), "AT" | "CH" | "LI") => CurrencyPlacement::BeforeSpaced,
+        "it" if region == "CH" => CurrencyPlacement::BeforeSpaced,
+        "nl" => CurrencyPlacement::BeforeSpaced,
+        "de" | "fr" | "it" | "pl" | "cs" | "sk" | "hu" | "ro" | "sv" | "nb" | "no" | "da"
+        | "fi" | "ru" | "uk" | "be" | "bg" | "hr" | "sl" | "sr" | "el" => {
+            CurrencyPlacement::AfterSpaced
+        }
+        _ => CurrencyPlacement::Before,
+    }
+}
+
 pub fn format_currency(value: f64, currency_code: &str, locale: &str) -> String {
     let upper = currency_code.to_uppercase();
     let symbol = currency_symbol(&upper, locale);
     let decimals: i32 = match upper.as_str() {
-        "JPY" | "KRW" | "VND" | "IDR" | "HUF" | "CLP" | "ISK" | "PYG" | "UGX" | "RWF" => 0,
+        "JPY" | "KRW" | "VND" | "IDR" | "HUF" | "CLP" | "ISK" | "PYG" | "UGX" | "RWF" | "BIF"
+        | "DJF" | "GNF" | "KMF" | "VUV" | "XAF" | "XOF" | "XPF" => 0,
+        "BHD" | "IQD" | "JOD" | "KWD" | "LYD" | "OMR" | "TND" => 3,
         _ => 2,
     };
     let number_str = format_number(value, locale, decimals, true);
-    let primary = locale.split('-').next().unwrap_or(locale).to_lowercase();
-    match primary.as_str() {
-        "sv" | "nb" | "da" | "pl" | "cs" | "sk" | "hu" | "ro" => {
-            format!("{}\u{00A0}{}", number_str, symbol)
-        }
-        "fr" => format!("{}\u{202F}{}", number_str, symbol),
-        _ => format!("{}{}", symbol, number_str),
+    match currency_placement(locale) {
+        CurrencyPlacement::Before => format!("{}{}", symbol, number_str),
+        CurrencyPlacement::BeforeSpaced => format!("{}\u{00A0}{}", symbol, number_str),
+        CurrencyPlacement::AfterSpaced => format!("{}\u{00A0}{}", number_str, symbol),
     }
+}
+
+/// `locale.formatCurrency` with its checks (LOC-15): an unknown currency
+/// code or locale is an error.
+pub fn format_currency_checked(
+    value: f64,
+    currency_code: &str,
+    locale: &str,
+) -> Result<String, String> {
+    check_currency_code(currency_code)?;
+    check_locale_tag(locale)?;
+    Ok(format_currency(value, currency_code, locale))
+}
+
+/// `locale.formatNumber` with its checks (LOC-14): an unknown locale or a
+/// bad option is an error.
+pub fn format_number_checked(
+    value: f64,
+    locale: &str,
+    options_json: &str,
+) -> Result<String, String> {
+    check_locale_tag(locale)?;
+    let options = parse_number_options_checked(options_json)?;
+    Ok(format_number_with(value, locale, &options))
 }
 
 // ---------------------------------------------------------------------------
@@ -1164,6 +1436,115 @@ mod tests {
     #[test]
     fn test_format_number_no_grouping() {
         assert_eq!(format_number(1299.99, "en", 2, false), "1299.99");
+    }
+
+    #[test]
+    fn eur_in_de_de_puts_the_sign_after_the_amount() {
+        // Issue #21 (LOC-15): CLDR places the sign after the amount.
+        assert_eq!(
+            format_currency(1299.0, "EUR", "de-DE"),
+            "1.299,00\u{00A0}\u{20AC}"
+        );
+        assert_eq!(
+            format_currency(1299.0, "EUR", "fr-FR"),
+            "1\u{202F}299,00\u{00A0}\u{20AC}"
+        );
+        assert_eq!(
+            format_currency(1299.0, "EUR", "de-AT"),
+            "\u{20AC}\u{00A0}1.299,00"
+        );
+        assert_eq!(
+            format_currency(1299.0, "EUR", "nl-NL"),
+            "\u{20AC}\u{00A0}1.299,00"
+        );
+        assert_eq!(format_currency(1299.0, "EUR", "en-IE"), "\u{20AC}1,299.00");
+        assert_eq!(format_currency(5.0, "KWD", "en"), "KWD5.000");
+    }
+
+    #[test]
+    fn percent_style_scales_and_adds_the_percent_sign() {
+        // Issue #22 (LOC-14): `style: percent` was ignored.
+        let pct = |v: f64, tag: &str, opts: &str| format_number_checked(v, tag, opts).unwrap();
+        assert_eq!(pct(0.5, "en-US", r#"{"style":"percent"}"#), "50%");
+        assert_eq!(pct(0.5, "de-DE", r#"{"style":"percent"}"#), "50\u{00A0}%");
+        assert_eq!(pct(0.5, "fr", r#"{"style":"percent"}"#), "50\u{202F}%");
+        assert_eq!(
+            pct(
+                0.1234,
+                "en",
+                r#"{"style":"percent","maximumFractionDigits":1}"#
+            ),
+            "12.3%"
+        );
+        assert_eq!(pct(12.5, "en", r#"{"style":"percent"}"#), "1,250%");
+    }
+
+    #[test]
+    fn number_options_fraction_digits_and_defaults() {
+        let num = |v: f64, tag: &str, opts: &str| format_number_checked(v, tag, opts).unwrap();
+        assert_eq!(num(1234567.89, "en", "{}"), "1,234,567.89");
+        assert_eq!(num(1234567.89, "de-DE", ""), "1.234.567,89");
+        assert_eq!(num(1.5, "en", "{}"), "1.50");
+        assert_eq!(
+            num(
+                0.1234,
+                "en-US",
+                r#"{"minimumFractionDigits":2,"maximumFractionDigits":2}"#
+            ),
+            "0.12"
+        );
+        assert_eq!(
+            num(
+                1.5,
+                "en",
+                r#"{"minimumFractionDigits":0,"maximumFractionDigits":3}"#
+            ),
+            "1.5"
+        );
+        assert_eq!(
+            num(
+                2.0,
+                "de",
+                r#"{"minimumFractionDigits":0,"maximumFractionDigits":3}"#
+            ),
+            "2"
+        );
+        assert_eq!(num(1299.0, "en", r#"{"useGrouping":false}"#), "1299.00");
+    }
+
+    #[test]
+    fn unknown_codes_locales_and_options_are_errors() {
+        // Issue #23 (LOC-14, LOC-15): no silent formatting.
+        assert!(format_currency_checked(5.0, "XXQ", "en").is_err());
+        assert!(format_currency_checked(5.0, "EUR", "zz-ZZ").is_err());
+        assert!(format_currency_checked(5.0, "EUR", "en-ZZ").is_err());
+        assert!(format_currency_checked(5.0, "eur", "de-DE").is_ok());
+        assert!(format_number_checked(1.5, "zz-ZZ", "{}").is_err());
+        assert!(format_number_checked(1.5, "en", r#"{"style":"currency"}"#).is_err());
+        assert!(format_number_checked(1.5, "en", r#"{"precision":2}"#).is_err());
+        assert!(format_number_checked(1.5, "en", r#"{"maximumFractionDigits":21}"#).is_err());
+        assert!(format_number_checked(1.5, "en", r#"{"maximumFractionDigits":-1}"#).is_err());
+        assert!(
+            format_number_checked(
+                1.5,
+                "en",
+                r#"{"minimumFractionDigits":3,"maximumFractionDigits":1}"#
+            )
+            .is_err()
+        );
+        assert!(format_number_checked(1.5, "en", r#"{"useGrouping":"yes"}"#).is_err());
+        assert!(format_number_checked(1.5, "en", "[1]").is_err());
+        for good in [
+            "en",
+            "en-US",
+            "de-DE",
+            "zh-Hant-TW",
+            "es-419",
+            "pt_BR",
+            "fil-PH",
+        ] {
+            assert!(check_locale_tag(good).is_ok(), "{good}");
+        }
     }
 
     #[test]

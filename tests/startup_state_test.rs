@@ -130,6 +130,7 @@ fn request(path: &str) -> RequestContext {
         body_bytes: None,
         params: HashMap::new(),
         query: HashMap::new(),
+        peer_addr: None,
     }
 }
 

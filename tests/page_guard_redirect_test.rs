@@ -80,6 +80,7 @@ fn build_request() -> RequestContext {
         body_bytes: None,
         params: Default::default(),
         query: Default::default(),
+        peer_addr: None,
     }
 }
 

@@ -1,7 +1,8 @@
 //! Fixed-window rate limiter and axum middleware.
 //!
 //! Configured by `_rate_limit_configure` during WASM init. Strategy is either
-//! `ip` (key by `X-Forwarded-For`/`X-Real-IP`, falling back to a constant) or
+//! `ip` (key by `X-Forwarded-For`/`X-Real-IP`, falling back to the peer
+//! address) or
 //! `user` (key by the application's session cookie, falling back to ip).
 
 use std::collections::HashMap;
@@ -75,8 +76,15 @@ impl RateLimiter {
 
 pub type SharedRateLimiter = Arc<RateLimiter>;
 
-/// Derive the rate-limit key from request headers using the configured strategy.
-fn extract_key(strategy: RateLimitStrategy, session_cookie: &str, headers: &HeaderMap) -> String {
+/// Derive the rate-limit key from request headers using the configured
+/// strategy. `peer` is the connected peer's address, used when no
+/// forwarding header names the client.
+fn extract_key(
+    strategy: RateLimitStrategy,
+    session_cookie: &str,
+    headers: &HeaderMap,
+    peer: Option<&str>,
+) -> String {
     fn header(headers: &HeaderMap, name: &str) -> Option<String> {
         headers
             .get(name)
@@ -96,6 +104,7 @@ fn extract_key(strategy: RateLimitStrategy, session_cookie: &str, headers: &Head
     let ip_key = || {
         let ip = header(headers, "x-forwarded-for")
             .or_else(|| header(headers, "x-real-ip"))
+            .or_else(|| peer.map(str::to_string))
             .unwrap_or_else(|| "unknown".to_string());
         format!("ip:{}", ip)
     };
@@ -114,19 +123,22 @@ pub async fn rate_limit_middleware(
     req: Request,
     next: Next,
 ) -> Response {
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|axum::extract::ConnectInfo(addr)| addr.ip().to_string());
     let key = extract_key(
         limiter.config().strategy,
         &limiter.session_cookie,
         req.headers(),
+        peer.as_deref(),
     );
     if limiter.allow(&key) {
         return next.run(req).await;
     }
     let retry_after = limiter.config().window_secs.to_string();
-    let body = format!(
-        r#"{{"ok":false,"error":"rate_limit_exceeded","retry_after":{}}}"#,
-        limiter.config().window_secs
-    );
+    // SRV-I002 envelope; the wait is in the `Retry-After` header.
+    let body = crate::error::error_envelope("RATE_LIMITED", "Too many requests");
     Response::builder()
         .status(StatusCode::TOO_MANY_REQUESTS)
         .header(header::CONTENT_TYPE, "application/json")
@@ -148,13 +160,33 @@ mod tests {
             HeaderValue::from_static("frame.sid=abc; sid=zzz"),
         );
         assert_eq!(
-            extract_key(RateLimitStrategy::User, "frame.sid", &headers),
+            extract_key(RateLimitStrategy::User, "frame.sid", &headers, None),
             "user:abc"
         );
         // Without the configured cookie the key falls back to the client ip.
         assert_eq!(
-            extract_key(RateLimitStrategy::User, "app.sid", &headers),
+            extract_key(RateLimitStrategy::User, "app.sid", &headers, None),
             "ip:unknown"
+        );
+    }
+
+    #[test]
+    fn ip_strategy_keys_a_direct_client_by_its_peer_address() {
+        // Issue #25: without forwarding headers every client shared the key
+        // "ip:unknown".
+        let headers = HeaderMap::new();
+        assert_eq!(
+            extract_key(RateLimitStrategy::Ip, "sid", &headers, Some("10.0.0.7")),
+            "ip:10.0.0.7"
+        );
+        let mut forwarded = HeaderMap::new();
+        forwarded.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.9, 10.0.0.1"),
+        );
+        assert_eq!(
+            extract_key(RateLimitStrategy::Ip, "sid", &forwarded, Some("10.0.0.7")),
+            "ip:203.0.113.9"
         );
     }
 }

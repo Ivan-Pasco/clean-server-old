@@ -1,7 +1,7 @@
 //! Async Task Host Functions
 //!
 //! `_async_fire_slot` and `_async_await_slot` run the `background` and
-//! `later` statements (HOST_BRIDGE.md § Async, specification 19-async.md),
+//! `later` statements, `_async_task_failed` reports a task that failed (HOST_BRIDGE.md § Async, specification 19-async.md),
 //! and `_server_sleep` suspends the calling thread (HOST_BRIDGE.md § State
 //! and Sleep).
 //!
@@ -12,6 +12,7 @@
 //! has returned. When that is differs per host (clean-server: after the
 //! handler; clean-runner: after `start:`), so draining is the host's call.
 
+use super::helpers::read_raw_string;
 use super::state::WasmStateCore;
 use crate::error::BridgeResult;
 use tracing::{debug, warn};
@@ -58,6 +59,27 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
         task.call(&mut caller, env)
     });
 
+    // _async_task_failed(name_ptr, name_len, message_ptr, message_len) — a
+    // task's call raised an error that no `onError` handled. The task
+    // function calls this before it ends, so the failure is never silent:
+    // the host writes the function name and the message to stderr.
+    crate::register_bridge_fn!(
+        linker,
+        "env",
+        "_async_task_failed",
+        |mut caller: Caller<'_, S>,
+         name_ptr: i32,
+         name_len: i32,
+         message_ptr: i32,
+         message_len: i32| {
+            let name = read_raw_string(&mut caller, name_ptr, name_len)
+                .unwrap_or_else(|| "<unknown>".to_string());
+            let message = read_raw_string(&mut caller, message_ptr, message_len)
+                .unwrap_or_default();
+            eprintln!("{}", task_failure_line(&name, &message));
+        }
+    );
+
     // _server_sleep(ms: i64) — suspend for `ms` milliseconds.
     crate::register_bridge_fn!(
         linker,
@@ -70,6 +92,14 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
     );
 
     Ok(())
+}
+
+/// The log line for a task whose call raised an unhandled error.
+pub fn task_failure_line(function: &str, message: &str) -> String {
+    format!(
+        "[ERROR] background task '{}' failed: {}",
+        function, message
+    )
 }
 
 /// A queued task that trapped or could not be called.
