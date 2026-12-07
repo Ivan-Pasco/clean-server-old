@@ -115,10 +115,11 @@ pub struct ServerConfig {
     pub host: String,
     /// Port to listen on
     pub port: u16,
-    /// Enable CORS
+    /// Apply the application's `cors:` configuration. CORS is closed by
+    /// default: with no `cors:` (no `_cors_configure` call) the server adds
+    /// no CORS headers whatever this says; `false` (`--no-cors`) also turns
+    /// a declared one off.
     pub cors_enabled: bool,
-    /// CORS allowed origins (if empty, allows any)
-    pub cors_origins: Vec<String>,
     /// Request body size limit (bytes)
     pub body_limit: usize,
     /// Database URL (e.g., "sqlite://app.db", "postgres://user:pass@host/db")
@@ -154,7 +155,6 @@ impl Default for ServerConfig {
             host: "0.0.0.0".to_string(),
             port: 3000,
             cors_enabled: true,
-            cors_origins: vec![],
             body_limit: 10 * 1024 * 1024, // 10MB
             database_url: std::env::var("DATABASE_URL").ok(),
             database_max_connections: 10,
@@ -536,6 +536,7 @@ pub async fn start_server(wasm_path: PathBuf, mut config: ServerConfig) -> Runti
         Arc::new(RateLimiter::new(cfg).with_session_cookie(session_cookie))
     });
     let cors_runtime: Option<CorsConfig> = runtime_cfg.cors.clone();
+    let content_security_policy = runtime_cfg.content_security_policy.clone();
 
     // Check if any routes were registered
     if router.is_empty() {
@@ -634,6 +635,7 @@ pub async fn start_server(wasm_path: PathBuf, mut config: ServerConfig) -> Runti
         &resolved_artifacts,
         cors_runtime,
         rate_limiter,
+        content_security_policy,
     );
 
     // Start server
@@ -666,6 +668,7 @@ fn build_router(
     resolved_artifacts: &[ResolvedArtifact],
     cors_runtime: Option<CorsConfig>,
     rate_limiter: Option<SharedRateLimiter>,
+    content_security_policy: Option<String>,
 ) -> Router {
     // Reserved routes that already have explicit handlers below. Manifest
     // artifacts targeting these paths fall back to the dedicated handler
@@ -724,19 +727,23 @@ fn build_router(
         );
     }
 
-    // Add CORS. Precedence: explicit runtime config from `_cors_configure`
-    // wins; otherwise fall back to the CLI-driven `cors_enabled` permissive
-    // default for backwards compatibility.
-    if let Some(runtime_cors) = cors_runtime {
+    // CORS is closed by default (gap SRV-42): only an application that
+    // declares `cors:` (the `_cors_configure` bridge) gets CORS headers.
+    // `--no-cors` turns a declared one off too.
+    if let Some(runtime_cors) = cors_runtime.filter(|_| config.cors_enabled) {
         let cors = build_cors_layer(&runtime_cors);
         app = app.layer(cors);
-    } else if config.cors_enabled {
-        app = app.layer(
-            CorsLayer::new()
-                .allow_origin(Any)
-                .allow_methods(Any)
-                .allow_headers(Any),
-        );
+    }
+
+    // `security: csp:` (gap SRV-45): HTML responses carry the policy.
+    if let Some(policy) = content_security_policy
+        .as_deref()
+        .and_then(|p| axum::http::HeaderValue::from_str(p).ok())
+    {
+        app = app.layer(axum::middleware::map_response(move |response: Response| {
+            let policy = policy.clone();
+            async move { add_content_security_policy(response, &policy) }
+        }));
     }
 
     // Install rate-limit middleware when configured via `_rate_limit_configure`.
@@ -751,6 +758,33 @@ fn build_router(
     app = app.layer(TraceLayer::new_for_http());
 
     app
+}
+
+/// Add `Content-Security-Policy: <policy>` to an HTML response (Content-Type
+/// `text/html`) that does not carry the header already.
+fn add_content_security_policy(
+    mut response: Response,
+    policy: &axum::http::HeaderValue,
+) -> Response {
+    let is_html = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            ct.split(';')
+                .next()
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/html"))
+        });
+    if is_html
+        && !response
+            .headers()
+            .contains_key(header::CONTENT_SECURITY_POLICY)
+    {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_SECURITY_POLICY, policy.clone());
+    }
+    response
 }
 
 /// Translate a `CorsConfig` (populated by `_cors_configure`) into a tower-http
@@ -1246,7 +1280,7 @@ async fn handle_request_inner(
             }
         };
 
-        let client_id = crate::websocket::next_client_id();
+        let client_id = crate::websocket::new_connection_id();
         let wasm = state.wasm.clone();
         let ws_state = state.ws_state.clone();
 
@@ -1314,14 +1348,20 @@ async fn handle_request_inner(
 
             // If a global error handler is registered via
             // `_http_set_global_error_handler`, invoke it before falling back
-            // to the default 500. The handler reads `err.message` from the
-            // `X-Clean-Error` request header (via `_req_header`). That text
-            // can reach the client (`"internal: " + err.message`), so it is
-            // the generic message: the trap kind and WASM backtrace were
-            // logged above and stay on the server.
-            if let (Some(handler_name), Some(mut err_ctx), Some(err_auth)) =
-                (global_error_handler, err_ctx_clone, err_auth_clone)
-            {
+            // to the default 500 — except for a trap: a trap is a program
+            // bug, not an error the program raised, so it never reaches
+            // `handle:` (gap SRV-46). The handler reads `err.message` from
+            // the `X-Clean-Error` request header (via `_req_header`): the
+            // raised error's own text, or the generic message when the
+            // module cannot say (older compilers). Trap kinds and WASM
+            // backtraces are only logged.
+            let reaches_error_handler = !matches!(e, RuntimeError::Trap { .. });
+            if let (true, Some(handler_name), Some(mut err_ctx), Some(err_auth)) = (
+                reaches_error_handler,
+                global_error_handler,
+                err_ctx_clone,
+                err_auth_clone,
+            ) {
                 let error_message = client_error_message(&e);
                 err_ctx
                     .headers
@@ -1360,11 +1400,16 @@ async fn handle_request_inner(
 }
 
 /// The text a client may see for a failed handler: the route message for a
-/// missing route, the generic internal-error message for everything else.
+/// missing route, the raised error's own message for an unhandled Clean
+/// error, the generic internal-error message for everything else.
 /// Trap details and backtraces are only logged.
 fn client_error_message(err: &RuntimeError) -> String {
     match err {
         RuntimeError::Route { message } => message.clone(),
+        RuntimeError::Raised {
+            message: Some(message),
+            ..
+        } => message.clone(),
         _ => crate::error::INTERNAL_ERROR_MESSAGE.to_string(),
     }
 }

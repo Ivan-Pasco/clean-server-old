@@ -43,6 +43,22 @@ pub enum RuntimeError {
     #[error("Configuration error: {message}")]
     Config { message: String },
 
+    /// A handler ended because a Clean error (`error(...)` or another
+    /// raised error) was not handled. The module said so through its
+    /// `__raised_error` export. `message` is the error's text, `None` when
+    /// it could not be read. It may reach the `handle:` error handler.
+    #[error("Unhandled error in {handler}: {}", message.as_deref().unwrap_or("(message unreadable)"))]
+    Raised {
+        handler: String,
+        message: Option<String>,
+    },
+
+    /// A handler trapped: a program bug (division by zero, out of bounds,
+    /// out of memory, ...), not a raised error. Never reaches `handle:`;
+    /// the details stay in the server log (gap SRV-46).
+    #[error("{message}")]
+    Trap { message: String },
+
     /// I/O error
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

@@ -1,7 +1,8 @@
 //! Runtime configuration populated by `server:` block bridge calls during WASM init.
 //!
 //! Values written here by `_http_listen_on`, `_cors_configure`,
-//! `_rate_limit_configure`, and `_http_set_global_error_handler` outlive the
+//! `_rate_limit_configure`, `_http_set_global_error_handler` and
+//! `_security_configure` outlive the
 //! transient `WasmState` used for initialization and are read by `start_server`
 //! when building the axum router. Per-request `WasmState`s receive an `Arc`
 //! clone so the same handle is shared everywhere.
@@ -17,6 +18,9 @@ pub struct RuntimeConfig {
     pub cors: Option<CorsConfig>,
     pub rate_limit: Option<RateLimitConfig>,
     pub global_error_handler: Option<String>,
+    /// `Content-Security-Policy` for HTML responses, from `security: csp:`
+    /// (`_security_configure`). `None` = no header.
+    pub content_security_policy: Option<String>,
 }
 
 #[derive(Debug, Clone)]

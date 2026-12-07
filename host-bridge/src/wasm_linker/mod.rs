@@ -56,8 +56,9 @@ pub use list_funcs::reset_list_store;
 
 // Re-export core types
 pub use helpers::{
-    read_length_prefixed_bytes, read_raw_bytes, read_raw_string, read_string_from_caller,
-    write_bytes_to_caller, write_string_to_caller, STRING_LENGTH_PREFIX_SIZE,
+    call_module_malloc, read_length_prefixed_bytes, read_raw_bytes, read_raw_string,
+    read_string_from_caller, record_alloc_failure, write_bytes_to_caller, write_string_to_caller,
+    STRING_LENGTH_PREFIX_SIZE,
 };
 pub use state::{
     AsyncTaskQueue, AuthContext, HttpResponseBuilder, RequestContext, SharedDbBridge, WasmMemory,
@@ -65,7 +66,26 @@ pub use state::{
 };
 
 use crate::error::BridgeResult;
-use wasmtime::{Engine, Linker};
+use wasmtime::{CallHook, Engine, Linker, Store};
+
+/// Make a host function whose allocation failed trap (clean-server-old #40).
+///
+/// Host functions that write a result into module memory call the module's
+/// `malloc`. When that fails (the module ran out of memory and its `malloc`
+/// trapped) the helper records the error in the store's `WasmMemory`; this
+/// hook returns it when the host function returns, so the call traps with
+/// the module's own message instead of handing a 0 pointer back to the
+/// program. Every host installs it on every store it creates.
+pub fn install_alloc_trap_hook<S: WasmStateCore>(store: &mut Store<S>) {
+    store.call_hook(|mut ctx, hook| {
+        if matches!(hook, CallHook::ReturningFromHost) {
+            if let Some(err) = ctx.data_mut().memory_mut().take_failed_allocation() {
+                return Err(err);
+            }
+        }
+        Ok(())
+    });
+}
 
 /// Register a bridge function under its canonical name and, when it follows the
 /// `_namespace_fn` convention, also under its `namespace.fn` dot-notation alias.

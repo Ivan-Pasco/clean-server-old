@@ -437,6 +437,71 @@ fn classify_handler_error(handler_name: &str, err: wasmtime::Error) -> RuntimeEr
     }
 }
 
+/// The module export that tells a raised error from a trap (gap SRV-46).
+///
+/// A mutable `i32` global with the encoding of the compiler's error state
+/// (MEMORY_MODEL.md, `ERROR_STATE_GLOBAL`): `(message << 1) | raised`.
+/// Bit 0 set: the call ended because a Clean `error(...)` (or another
+/// raised error) was not handled; bits 1..31 then hold the address of the
+/// error's length-prefixed UTF-8 message. Bit 0 clear: the call trapped (a
+/// program bug). Modules from older compilers do not export it.
+pub const RAISED_ERROR_GLOBAL: &str = "__raised_error";
+
+/// Clear `__raised_error` before a handler call. The instance carries the
+/// startup state, so a value left by `start:` must not leak into the call.
+fn reset_raised_error(store: &mut Store<WasmState>, instance: &Instance) {
+    if let Some(global) = instance.get_global(&mut *store, RAISED_ERROR_GLOBAL)
+        && let Err(e) = global.set(&mut *store, wasmtime::Val::I32(0))
+    {
+        warn!("Cannot reset {}: {}", RAISED_ERROR_GLOBAL, e);
+    }
+}
+
+/// Turn a failed handler call into the error the server acts on.
+///
+/// - The module exports `__raised_error` with bit 0 set: an unhandled raised
+///   error, `RuntimeError::Raised` carrying its message (`None` when the
+///   message cannot be read).
+/// - It exports it with bit 0 clear: a trap, `RuntimeError::Trap`. The trap
+///   and its WASM backtrace are logged here; they never leave the server.
+/// - It does not export it (an older compiler): the error as before.
+fn classify_call_failure(
+    store: &mut Store<WasmState>,
+    instance: &Instance,
+    handler_name: &str,
+    err: wasmtime::Error,
+) -> RuntimeError {
+    let Some(global) = instance.get_global(&mut *store, RAISED_ERROR_GLOBAL) else {
+        return classify_handler_error(handler_name, err);
+    };
+    let value = global.get(&mut *store).i32().unwrap_or(0);
+    if value & 1 == 1 {
+        let address = (value as u32) >> 1;
+        let message = if address == 0 {
+            None
+        } else {
+            instance
+                .get_memory(&mut *store, "memory")
+                .and_then(|memory| {
+                    crate::memory::read_string_from_memory(store, &memory, address).ok()
+                })
+        };
+        debug!(
+            "Handler {} raised an unhandled error: {:?}",
+            handler_name, message
+        );
+        RuntimeError::Raised {
+            handler: handler_name.to_string(),
+            message,
+        }
+    } else {
+        error!("Handler {} trapped: {:?}", handler_name, err);
+        RuntimeError::Trap {
+            message: classify_handler_error(handler_name, err).to_string(),
+        }
+    }
+}
+
 /// Default memory limit: 128 MB. Raised from 32 MB because realistic
 /// SSR handlers (page rendering with iterate + string.split + string.trim
 /// chains, design-doc validators, etc.) exhaust 32 MB inside a single
@@ -1059,6 +1124,8 @@ impl WasmInstance {
         state.smtp_state = self.smtp_state.clone();
         let mut store = Store::new(&self.engine, state);
         store.limiter(|state| &mut state.limits);
+        // A host function whose allocation fails traps (clean-server-old #40).
+        host_bridge::install_alloc_trap_hook(&mut store);
         store.set_epoch_deadline(NO_EPOCH_DEADLINE);
         // Copy the resolved callback contracts into the fresh state so bridge
         // functions like `_ui_render_page` can look up their dispatch rules.
@@ -1198,9 +1265,18 @@ impl WasmInstance {
         debug!("Calling handler: {}", handler_name);
 
         if let Ok(handler) = instance.get_typed_func::<(), i32>(&mut store, handler_name) {
-            let result_ptr = handler
-                .call(&mut store, ())
-                .map_err(|e| classify_handler_error(handler_name, e))?;
+            reset_raised_error(&mut store, &instance);
+            let result_ptr = match handler.call(&mut store, ()) {
+                Ok(p) => p,
+                Err(e) => {
+                    return Err(classify_call_failure(
+                        &mut store,
+                        &instance,
+                        handler_name,
+                        e,
+                    ));
+                }
+            };
 
             let result =
                 crate::memory::read_string_from_memory(&store, &memory, result_ptr as u32)?;
@@ -1260,9 +1336,18 @@ impl WasmInstance {
 
         let result =
             if let Ok(handler) = instance.get_typed_func::<(), i32>(&mut store, handler_name) {
-                let result_ptr = handler
-                    .call(&mut store, ())
-                    .map_err(|e| classify_handler_error(handler_name, e))?;
+                reset_raised_error(&mut store, &instance);
+                let result_ptr = match handler.call(&mut store, ()) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return Err(classify_call_failure(
+                            &mut store,
+                            &instance,
+                            handler_name,
+                            e,
+                        ));
+                    }
+                };
 
                 // When the handler signalled a redirect via `_http_redirect` /
                 // `_res_redirect`, its i32 return value is not guaranteed to be a
@@ -1327,9 +1412,11 @@ impl WasmInstance {
         }
         store.data_mut().sse_sender = Some(sse_tx);
 
+        reset_raised_error(&mut store, &instance);
         if let Some(outcome) = call_export_discarding_result(&mut store, &instance, handler_name) {
             if let Err(e) = outcome {
-                error!("SSE handler {} failed: {}", handler_name, e);
+                let failure = classify_call_failure(&mut store, &instance, handler_name, e);
+                error!("SSE handler {} failed: {}", handler_name, failure);
             }
             // Tasks the handler started can still emit before the stream closes.
             run_async_tasks(&mut store, &instance);
@@ -1347,20 +1434,19 @@ impl WasmInstance {
     /// Call a WebSocket handler (onConnect / onMessage / onClose).
     ///
     /// Creates a fresh WASM instance, sets the request context and auth context,
-    /// then calls the named export synchronously.  The WebSocket client ID and
-    /// the current message payload are provided via `websocket::WS_CLIENT_ID` and
+    /// then calls the named export synchronously.  The connection id and
+    /// the current message payload are provided via `websocket::WS_CONN_ID` and
     /// `websocket::WS_MESSAGE` task-locals that the caller must have set before
     /// invoking this method (see `websocket::call_wasm_ws_handler`).
     ///
     /// Returns `Ok(())` on success.  The handler's return value is ignored
     /// because WebSocket handlers communicate back to clients via bridge functions
-    /// (`_ws_send`, `_ws_broadcast`, etc.) rather than returning a response body.
+    /// (`_ws_send_to`, `_ws_broadcast`, etc.) rather than returning a response body.
     pub fn call_handler_ws(
         &self,
         handler_name: &str,
         request: RequestContext,
         auth_context: Option<AuthContext>,
-        _client_id: i64,
     ) -> RuntimeResult<()> {
         let (mut store, instance) = self.create_instance()?;
 
@@ -1373,13 +1459,15 @@ impl WasmInstance {
 
         // WebSocket handlers may export as () -> (), () -> i32 (string or
         // boolean) or () -> i64 (integer); the return value is discarded.
+        reset_raised_error(&mut store, &instance);
         if let Some(outcome) = call_export_discarding_result(&mut store, &instance, handler_name) {
-            outcome.map_err(|e| {
-                crate::error::RuntimeError::wasm(format!(
+            if let Err(e) = outcome {
+                let failure = classify_call_failure(&mut store, &instance, handler_name, e);
+                return Err(crate::error::RuntimeError::wasm(format!(
                     "WebSocket handler {} failed: {}",
-                    handler_name, e
-                ))
-            })?;
+                    handler_name, failure
+                )));
+            }
             run_async_tasks(&mut store, &instance);
             return Ok(());
         }
@@ -1452,6 +1540,7 @@ impl WasmInstance {
 
         // Job handlers may export as () -> (), () -> i32 (string or boolean)
         // or () -> i64 (integer); the return value is discarded.
+        reset_raised_error(&mut store, &instance);
         if let Some(outcome) = call_export_discarding_result(&mut store, &instance, handler_name) {
             outcome.map_err(job_error)?;
             run_async_tasks(&mut store, &instance);

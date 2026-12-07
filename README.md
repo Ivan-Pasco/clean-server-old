@@ -74,8 +74,8 @@ Options:
                                  [possible values: trace, debug, info, warn, error]
       --max-memory <MB>          Maximum WASM memory in MB [default: 512]
       --max-request-size <MB>    Maximum request body size in MB [default: 10]
-      --cors                     Enable CORS
-      --cors-origin <ORIGIN>     CORS allowed origin [default: *]
+      --no-cors                  Ignore the app's cors: block (CORS is closed
+                                 by default: no cors: block, no CORS headers)
   -h, --help                     Print help
   -V, --version                  Print version
 ```

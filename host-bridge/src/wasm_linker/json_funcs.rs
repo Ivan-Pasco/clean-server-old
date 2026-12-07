@@ -128,25 +128,25 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
     linker.func_wrap(
         "env",
         "_json_decode_v2",
-        |mut caller: Caller<'_, S>, bytes_ptr: i32, len: i32| -> i32 {
+        |mut caller: Caller<'_, S>, bytes_ptr: i32, len: i32| -> anyhow::Result<i32> {
             let json_str = match read_raw_string(&mut caller, bytes_ptr, len) {
                 Some(s) => s,
-                None => return 0, // sentinel: parse failure per BOXED_ANY_ABI §6
+                None => return Ok(0), // sentinel: parse failure per BOXED_ANY_ABI §6
             };
             let value: serde_json::Value = match serde_json::from_str(&json_str) {
                 Ok(v) => v,
                 Err(e) => {
                     debug!("_json_decode_v2: parse error: {}", e);
-                    return 0;
+                    return Ok(0);
                 }
             };
-            match write_boxed_any_recursive(&mut caller, &value) {
-                Ok(p) => p,
-                Err(e) => {
-                    error!("_json_decode_v2: allocation failure: {}", e);
-                    0
-                }
-            }
+            // A failed allocation is not a parse failure: the call traps
+            // (MEMORY_MODEL.md "Memory Growth"), it never returns the 0
+            // sentinel that `onError` would catch as invalid JSON.
+            write_boxed_any_recursive(&mut caller, &value).map_err(|e| {
+                error!("_json_decode_v2: allocation failure: {}", e);
+                e
+            })
         },
     )?;
 
@@ -170,19 +170,19 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
 
 /// Call the WASM module's exported `malloc(size: i32) -> i32` and return the
 /// allocated offset. Returns Err on any failure so the caller can propagate.
-fn wasm_malloc<S: WasmStateCore>(caller: &mut Caller<'_, S>, size: i32) -> Result<i32, String> {
+fn wasm_malloc<S: WasmStateCore>(caller: &mut Caller<'_, S>, size: i32) -> anyhow::Result<i32> {
     let malloc = caller
         .get_export("malloc")
         .and_then(|e| e.into_func())
-        .ok_or_else(|| "no malloc export".to_string())?;
+        .ok_or_else(|| anyhow::anyhow!("no malloc export"))?;
     let typed = malloc
         .typed::<i32, i32>(&*caller)
-        .map_err(|e| format!("malloc type mismatch: {}", e))?;
-    let ptr = typed
-        .call(&mut *caller, size)
-        .map_err(|e| format!("malloc call failed: {}", e))?;
+        .map_err(|e| anyhow::anyhow!("malloc type mismatch: {}", e))?;
+    // A trapping malloc (the module ran out of memory) is passed on
+    // unchanged so the bridge call traps with the module's own message.
+    let ptr = typed.call(&mut *caller, size)?;
     if ptr <= 0 {
-        return Err(format!("malloc returned invalid ptr {}", ptr));
+        return Err(anyhow::anyhow!("malloc returned invalid ptr {}", ptr));
     }
     Ok(ptr)
 }
@@ -215,23 +215,23 @@ fn read_lp_string<S: WasmStateCore>(
 }
 
 /// Allocate an LP string in guest memory via WASM malloc and return its offset.
-fn alloc_lp_string<S: WasmStateCore>(caller: &mut Caller<'_, S>, s: &str) -> Result<i32, String> {
+fn alloc_lp_string<S: WasmStateCore>(caller: &mut Caller<'_, S>, s: &str) -> anyhow::Result<i32> {
     let bytes = s.as_bytes();
     let len = bytes.len();
     let ptr = wasm_malloc(caller, (4 + len) as i32)?;
     let memory = caller
         .get_export("memory")
         .and_then(|e| e.into_memory())
-        .ok_or_else(|| "no memory export".to_string())?;
+        .ok_or_else(|| anyhow::anyhow!("no memory export"))?;
     let mut header = [0u8; 4];
     header.copy_from_slice(&(len as i32).to_le_bytes());
     memory
         .write(&mut *caller, ptr as usize, &header)
-        .map_err(|e| format!("LP header write failed: {}", e))?;
+        .map_err(|e| anyhow::anyhow!("LP header write failed: {}", e))?;
     if len > 0 {
         memory
             .write(&mut *caller, ptr as usize + 4, bytes)
-            .map_err(|e| format!("LP content write failed: {}", e))?;
+            .map_err(|e| anyhow::anyhow!("LP content write failed: {}", e))?;
     }
     Ok(ptr)
 }
@@ -363,7 +363,7 @@ fn read_boxed_any_recursive<S: WasmStateCore>(
 fn write_boxed_any_recursive<S: WasmStateCore>(
     caller: &mut Caller<'_, S>,
     value: &serde_json::Value,
-) -> Result<i32, String> {
+) -> anyhow::Result<i32> {
     // 12-byte outer box first, so children live at higher offsets when malloc
     // is a bump allocator. The order does not affect correctness; only
     // that the returned root points at a valid 12-byte block.
@@ -393,7 +393,7 @@ fn write_boxed_any_recursive<S: WasmStateCore>(
                 buf[0..4].copy_from_slice(&3i32.to_le_bytes());
                 buf[4..12].copy_from_slice(&f.to_le_bytes());
             } else {
-                return Err(format!("unhandled JSON number {:?}", n));
+                return Err(anyhow::anyhow!("unhandled JSON number {:?}", n));
             }
         }
         serde_json::Value::String(s) => {
@@ -413,7 +413,7 @@ fn write_boxed_any_recursive<S: WasmStateCore>(
             let memory = caller
                 .get_export("memory")
                 .and_then(|e| e.into_memory())
-                .ok_or_else(|| "no memory export".to_string())?;
+                .ok_or_else(|| anyhow::anyhow!("no memory export"))?;
             let mut arr_buf = vec![0u8; arr_size as usize];
             arr_buf[0..4].copy_from_slice(&(items.len() as i32).to_le_bytes());
             for (i, cp) in child_ptrs.iter().enumerate() {
@@ -422,7 +422,7 @@ fn write_boxed_any_recursive<S: WasmStateCore>(
             }
             memory
                 .write(&mut *caller, arr_ptr as usize, &arr_buf)
-                .map_err(|e| format!("Array write failed: {}", e))?;
+                .map_err(|e| anyhow::anyhow!("Array write failed: {}", e))?;
             buf[0..4].copy_from_slice(&5i32.to_le_bytes());
             buf[4..8].copy_from_slice(&arr_ptr.to_le_bytes());
         }
@@ -441,7 +441,7 @@ fn write_boxed_any_recursive<S: WasmStateCore>(
             let memory = caller
                 .get_export("memory")
                 .and_then(|e| e.into_memory())
-                .ok_or_else(|| "no memory export".to_string())?;
+                .ok_or_else(|| anyhow::anyhow!("no memory export"))?;
             let mut obj_buf = vec![0u8; obj_size as usize];
             obj_buf[0..4].copy_from_slice(&(map.len() as i32).to_le_bytes());
             for (i, (kp, vp)) in entries.iter().enumerate() {
@@ -451,7 +451,7 @@ fn write_boxed_any_recursive<S: WasmStateCore>(
             }
             memory
                 .write(&mut *caller, obj_ptr as usize, &obj_buf)
-                .map_err(|e| format!("Object write failed: {}", e))?;
+                .map_err(|e| anyhow::anyhow!("Object write failed: {}", e))?;
             buf[0..4].copy_from_slice(&6i32.to_le_bytes());
             buf[4..8].copy_from_slice(&obj_ptr.to_le_bytes());
         }
@@ -460,9 +460,9 @@ fn write_boxed_any_recursive<S: WasmStateCore>(
     let memory = caller
         .get_export("memory")
         .and_then(|e| e.into_memory())
-        .ok_or_else(|| "no memory export".to_string())?;
+        .ok_or_else(|| anyhow::anyhow!("no memory export"))?;
     memory
         .write(&mut *caller, box_ptr as usize, &buf)
-        .map_err(|e| format!("box write failed: {}", e))?;
+        .map_err(|e| anyhow::anyhow!("box write failed: {}", e))?;
     Ok(box_ptr)
 }

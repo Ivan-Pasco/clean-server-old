@@ -25,6 +25,7 @@ pub use time::TimeBridge;
 pub use wasm_linker::{
     // Linker creation
     create_linker,
+    install_alloc_trap_hook,
     read_length_prefixed_bytes,
     read_raw_string,
     // Helper functions

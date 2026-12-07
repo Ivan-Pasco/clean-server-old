@@ -258,9 +258,101 @@ pub fn read_raw_bytes<S: WasmStateCore>(
     Some(data[start..end].to_vec())
 }
 
+/// The module exports no `malloc`, so a host function cannot return a
+/// string to it. Hand-written test modules and modules whose host calls
+/// never return strings are like this; the call goes on with result 0, as
+/// before. It is not an allocation failure.
+#[derive(Debug)]
+pub struct NoMallocExport;
+
+impl std::fmt::Display for NoMallocExport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the module exports no malloc")
+    }
+}
+
+impl std::error::Error for NoMallocExport {}
+
+/// Call the module's exported `malloc(size)` and return the block's address.
+///
+/// Any failure is an error: a missing (`NoMallocExport`) or mistyped
+/// `malloc`, a `malloc` that traps (the module ran out of memory — MEMORY_MODEL.md "Memory Growth")
+/// or one that returns a non-positive address. A trap is passed on unchanged
+/// so the bridge call stops with the module's own message.
+pub fn call_module_malloc<S: WasmStateCore>(
+    caller: &mut Caller<'_, S>,
+    size: usize,
+) -> anyhow::Result<usize> {
+    let malloc = caller
+        .get_export("malloc")
+        .and_then(|e| e.into_func())
+        .ok_or(NoMallocExport)?;
+    let typed = malloc.typed::<i32, i32>(&*caller)?;
+    let size = i32::try_from(size)
+        .map_err(|_| anyhow::anyhow!("out of memory: cannot allocate {} bytes", size))?;
+    let p = typed.call(&mut *caller, size)?;
+    if p <= 0 {
+        return Err(anyhow::anyhow!(
+            "out of memory: malloc({}) returned {}",
+            size,
+            p
+        ));
+    }
+    Ok(p as usize)
+}
+
+/// Record a failed allocation inside a host function and return the 0 the
+/// function's signature needs (a module without `malloc` only gets the 0). The value never reaches the program: the
+/// store's call hook (`install_alloc_trap_hook`) turns the recorded error
+/// into a trap as soon as the host function returns, so the call traps
+/// instead of handing back a pointer to address 0 (clean-server-old #40).
+pub fn record_alloc_failure<S: WasmStateCore>(
+    caller: &mut Caller<'_, S>,
+    who: &str,
+    err: anyhow::Error,
+) -> i32 {
+    error!("{}: {}", who, err);
+    if !err.is::<NoMallocExport>() {
+        caller.data_mut().memory_mut().record_failed_allocation(err);
+    }
+    0
+}
+
+/// Write a Clean Language string to WASM memory and return its address.
+///
+/// A failed allocation makes the calling host function trap (see
+/// `record_alloc_failure`); the 0 returned then is never used.
+pub fn write_string_to_caller<S: WasmStateCore>(caller: &mut Caller<'_, S>, s: &str) -> i32 {
+    match try_write_string_to_caller(caller, s) {
+        Ok(p) => p,
+        Err(e) => record_alloc_failure(caller, "write_string_to_caller", e),
+    }
+}
+
+/// Write length-prefixed bytes to WASM memory and return their address.
+/// A failed allocation makes the calling host function trap.
+pub fn write_bytes_to_caller<S: WasmStateCore>(caller: &mut Caller<'_, S>, bytes: &[u8]) -> i32 {
+    match try_write_bytes_to_caller(caller, bytes) {
+        Ok(p) => p,
+        Err(e) => record_alloc_failure(caller, "write_bytes_to_caller", e),
+    }
+}
+
+/// Write a `list<string>` to WASM memory and return its address.
+/// A failed allocation makes the calling host function trap.
+pub fn write_string_list_to_caller<S: WasmStateCore>(
+    caller: &mut Caller<'_, S>,
+    parts: &[&[u8]],
+) -> i32 {
+    match try_write_string_list_to_caller(caller, parts) {
+        Ok(p) => p,
+        Err(e) => record_alloc_failure(caller, "write_string_list_to_caller", e),
+    }
+}
+
 /// Write a Clean Language string to WASM memory
 ///
-/// Returns the pointer to the written string, or 0 on failure.
+/// Returns the pointer to the written string, or the error that stops the call.
 ///
 /// This function uses WASM's malloc to allocate memory, ensuring the allocation
 /// is properly tracked by WASM's memory management. This is critical because
@@ -269,7 +361,10 @@ pub fn read_raw_bytes<S: WasmStateCore>(
 /// IMPORTANT: After allocation, we explicitly update the __heap_ptr global to ensure
 /// subsequent WASM allocations don't overlap with this allocation. This is needed
 /// because re-entrant malloc calls may not always properly update the global.
-pub fn write_string_to_caller<S: WasmStateCore>(caller: &mut Caller<'_, S>, s: &str) -> i32 {
+fn try_write_string_to_caller<S: WasmStateCore>(
+    caller: &mut Caller<'_, S>,
+    s: &str,
+) -> anyhow::Result<i32> {
     let bytes = s.as_bytes();
     let len = bytes.len();
     let total_size = STRING_LENGTH_PREFIX_SIZE + len;
@@ -295,41 +390,7 @@ pub fn write_string_to_caller<S: WasmStateCore>(caller: &mut Caller<'_, S>, s: &
 
     // MUST use WASM's malloc to allocate - updating memory[0] doesn't work
     // because WASM's allocator uses a global variable, not linear memory.
-    let ptr = if let Some(malloc) = caller.get_export("malloc").and_then(|e| e.into_func()) {
-        debug!(
-            "write_string_to_caller: Found malloc export, calling WASM malloc({})",
-            total_size
-        );
-        match malloc.typed::<i32, i32>(&*caller) {
-            Ok(typed_malloc) => match typed_malloc.call(&mut *caller, total_size as i32) {
-                Ok(p) if p > 0 => {
-                    debug!(
-                        "write_string_to_caller: WASM malloc({}) returned ptr={}",
-                        total_size, p
-                    );
-                    p as usize
-                }
-                Ok(p) => {
-                    error!(
-                        "write_string_to_caller: WASM malloc returned invalid ptr={}",
-                        p
-                    );
-                    return 0;
-                }
-                Err(e) => {
-                    error!("write_string_to_caller: WASM malloc call failed: {}", e);
-                    return 0;
-                }
-            },
-            Err(e) => {
-                error!("write_string_to_caller: malloc type mismatch: {}", e);
-                return 0;
-            }
-        }
-    } else {
-        error!("write_string_to_caller: No malloc export found");
-        return 0;
-    };
+    let ptr = call_module_malloc(caller, total_size)?;
 
     // Read __heap_ptr AFTER malloc to verify it was updated
     let heap_ptr_after = if let Some(heap_global) = caller
@@ -380,45 +441,45 @@ pub fn write_string_to_caller<S: WasmStateCore>(caller: &mut Caller<'_, S>, s: &
     let memory = match caller.get_export("memory").and_then(|e| e.into_memory()) {
         Some(m) => m,
         None => {
-            error!("write_string_to_caller: No memory export found after malloc");
-            return 0;
+            return Err(anyhow::anyhow!(
+                "write_string_to_caller: No memory export found after malloc"
+            ));
         }
     };
 
     // Ensure memory is large enough for the write (WASM malloc doesn't grow memory)
     if !ensure_memory_capacity(caller, &memory, ptr, total_size) {
-        error!(
+        return Err(anyhow::anyhow!(
             "write_string_to_caller: Failed to ensure memory capacity for {} bytes at ptr={}",
-            total_size, ptr
-        );
-        return 0;
+            total_size,
+            ptr
+        ));
     }
 
     // Write length prefix (4 bytes, little-endian)
     let len_bytes = (len as u32).to_le_bytes();
     if let Err(e) = memory.write(&mut *caller, ptr, &len_bytes) {
-        error!(
+        return Err(anyhow::anyhow!(
             "write_string_to_caller: Failed to write length at ptr={}: {}",
-            ptr, e
-        );
-        return 0;
+            ptr,
+            e
+        ));
     }
 
     // Write string data
     if let Err(e) = memory.write(&mut *caller, ptr + STRING_LENGTH_PREFIX_SIZE, bytes) {
-        error!(
+        return Err(anyhow::anyhow!(
             "write_string_to_caller: Failed to write string data at ptr={}: {}",
             ptr + STRING_LENGTH_PREFIX_SIZE,
             e
-        );
-        return 0;
+        ));
     }
 
     debug!(
         "write_string_to_caller: Successfully wrote {} bytes at ptr={}",
         len, ptr
     );
-    ptr as i32
+    Ok(ptr as i32)
 }
 
 /// Write bytes to WASM memory with length prefix
@@ -428,7 +489,10 @@ pub fn write_string_to_caller<S: WasmStateCore>(caller: &mut Caller<'_, S>, s: &
 ///
 /// IMPORTANT: After allocation, we explicitly update the __heap_ptr global to ensure
 /// subsequent WASM allocations don't overlap with this allocation.
-pub fn write_bytes_to_caller<S: WasmStateCore>(caller: &mut Caller<'_, S>, bytes: &[u8]) -> i32 {
+fn try_write_bytes_to_caller<S: WasmStateCore>(
+    caller: &mut Caller<'_, S>,
+    bytes: &[u8],
+) -> anyhow::Result<i32> {
     let len = bytes.len();
     let total_size = STRING_LENGTH_PREFIX_SIZE + len;
 
@@ -454,41 +518,7 @@ pub fn write_bytes_to_caller<S: WasmStateCore>(caller: &mut Caller<'_, S>, bytes
     // MUST use WASM's malloc to allocate - using State allocator causes memory overlap
     // because WASM's allocator uses a global variable that grows from ~1024 upward,
     // while State's allocator starts at 65536 and grows upward - they can overlap!
-    let ptr = if let Some(malloc) = caller.get_export("malloc").and_then(|e| e.into_func()) {
-        debug!(
-            "write_bytes_to_caller: Found malloc, calling WASM malloc({})",
-            total_size
-        );
-        match malloc.typed::<i32, i32>(&*caller) {
-            Ok(typed_malloc) => match typed_malloc.call(&mut *caller, total_size as i32) {
-                Ok(p) if p > 0 => {
-                    debug!(
-                        "write_bytes_to_caller: WASM malloc({}) returned ptr={}",
-                        total_size, p
-                    );
-                    p as usize
-                }
-                Ok(p) => {
-                    error!(
-                        "write_bytes_to_caller: WASM malloc returned invalid ptr={}",
-                        p
-                    );
-                    return 0;
-                }
-                Err(e) => {
-                    error!("write_bytes_to_caller: WASM malloc call failed: {}", e);
-                    return 0;
-                }
-            },
-            Err(e) => {
-                error!("write_bytes_to_caller: malloc type mismatch: {}", e);
-                return 0;
-            }
-        }
-    } else {
-        error!("write_bytes_to_caller: No malloc export found");
-        return 0;
-    };
+    let ptr = call_module_malloc(caller, total_size)?;
 
     // Read __heap_ptr AFTER malloc to verify it was updated
     let heap_ptr_after = if let Some(heap_global) = caller
@@ -538,38 +568,43 @@ pub fn write_bytes_to_caller<S: WasmStateCore>(caller: &mut Caller<'_, S>, bytes
     let memory = match caller.get_export("memory").and_then(|e| e.into_memory()) {
         Some(m) => m,
         None => {
-            error!("write_bytes_to_caller: No memory export found after malloc");
-            return 0;
+            return Err(anyhow::anyhow!(
+                "write_bytes_to_caller: No memory export found after malloc"
+            ));
         }
     };
 
     // Ensure memory is large enough for the write (WASM malloc doesn't grow memory)
     if !ensure_memory_capacity(caller, &memory, ptr, total_size) {
-        error!(
+        return Err(anyhow::anyhow!(
             "write_bytes_to_caller: Failed to ensure memory capacity for {} bytes at ptr={}",
-            total_size, ptr
-        );
-        return 0;
+            total_size,
+            ptr
+        ));
     }
 
     // Write length prefix
     let len_bytes = (len as u32).to_le_bytes();
     if let Err(e) = memory.write(&mut *caller, ptr, &len_bytes) {
-        error!("write_bytes_to_caller: Failed to write length: {}", e);
-        return 0;
+        return Err(anyhow::anyhow!(
+            "write_bytes_to_caller: Failed to write length: {}",
+            e
+        ));
     }
 
     // Write data
     if let Err(e) = memory.write(&mut *caller, ptr + STRING_LENGTH_PREFIX_SIZE, bytes) {
-        error!("write_bytes_to_caller: Failed to write data: {}", e);
-        return 0;
+        return Err(anyhow::anyhow!(
+            "write_bytes_to_caller: Failed to write data: {}",
+            e
+        ));
     }
 
     debug!(
         "write_bytes_to_caller: Successfully wrote {} bytes at ptr={}",
         len, ptr
     );
-    ptr as i32
+    Ok(ptr as i32)
 }
 
 /// Write a Clean Language `list<string>` to WASM memory.
@@ -588,17 +623,17 @@ pub fn write_bytes_to_caller<S: WasmStateCore>(caller: &mut Caller<'_, S>, bytes
 /// Each part is a byte string written unchanged (a part may hold a single
 /// byte of a multi-byte UTF-8 character, e.g. from `split("")`).
 ///
-/// Returns the pointer to the list block, or 0 on failure.
+/// Returns the pointer to the list block, or the error that stops the call.
 ///
 /// CRITICAL: Prior to this helper, `string_split` returned a JSON-encoded string
 /// instead of a list pointer. The compiler emits `iterate part in parts` code
 /// that reads the size at offset 0 and element pointers at offset 16 + i*4 —
 /// so feeding it a JSON-LP string caused the iterate to walk JSON bytes and
 /// either over-run (wrong count) or WASM-trap. See HOST_BRIDGE_STRING_SPLIT.
-pub fn write_string_list_to_caller<S: WasmStateCore>(
+fn try_write_string_list_to_caller<S: WasmStateCore>(
     caller: &mut Caller<'_, S>,
     parts: &[&[u8]],
-) -> i32 {
+) -> anyhow::Result<i32> {
     const LIST_HEADER_SIZE: usize = 16;
     const ELEM_PTR_SIZE: usize = 4;
 
@@ -609,42 +644,13 @@ pub fn write_string_list_to_caller<S: WasmStateCore>(
     // and __heap_ptr stays consistent).
     let mut element_ptrs: Vec<i32> = Vec::with_capacity(num_parts);
     for part in parts {
-        let p = write_bytes_to_caller(caller, part);
-        if p == 0 {
-            error!("write_string_list_to_caller: failed to allocate element string");
-            return 0;
-        }
-        element_ptrs.push(p);
+        element_ptrs.push(try_write_bytes_to_caller(caller, part)?);
     }
 
     // Allocate the list block (header + N pointer slots) via WASM malloc.
     let list_size = LIST_HEADER_SIZE + num_parts * ELEM_PTR_SIZE;
 
-    let list_ptr = if let Some(malloc) = caller.get_export("malloc").and_then(|e| e.into_func()) {
-        match malloc.typed::<i32, i32>(&*caller) {
-            Ok(typed_malloc) => match typed_malloc.call(&mut *caller, list_size as i32) {
-                Ok(p) if p > 0 => p as usize,
-                Ok(p) => {
-                    error!(
-                        "write_string_list_to_caller: malloc returned invalid ptr={}",
-                        p
-                    );
-                    return 0;
-                }
-                Err(e) => {
-                    error!("write_string_list_to_caller: malloc call failed: {}", e);
-                    return 0;
-                }
-            },
-            Err(e) => {
-                error!("write_string_list_to_caller: malloc type mismatch: {}", e);
-                return 0;
-            }
-        }
-    } else {
-        error!("write_string_list_to_caller: No malloc export found");
-        return 0;
-    };
+    let list_ptr = call_module_malloc(caller, list_size)?;
 
     // Defensive __heap_ptr fix-up: mirrors write_string_to_caller's pattern so
     // any malloc that fails to bump the global doesn't cause later overlap.
@@ -668,17 +674,18 @@ pub fn write_string_list_to_caller<S: WasmStateCore>(
     let memory = match caller.get_export("memory").and_then(|e| e.into_memory()) {
         Some(m) => m,
         None => {
-            error!("write_string_list_to_caller: No memory export after malloc");
-            return 0;
+            return Err(anyhow::anyhow!(
+                "write_string_list_to_caller: No memory export after malloc"
+            ));
         }
     };
 
     if !ensure_memory_capacity(caller, &memory, list_ptr, list_size) {
-        error!(
+        return Err(anyhow::anyhow!(
             "write_string_list_to_caller: Failed to ensure memory capacity ({} bytes at ptr={})",
-            list_size, list_ptr
-        );
-        return 0;
+            list_size,
+            list_ptr
+        ));
     }
 
     // Build the 16-byte header.
@@ -689,11 +696,10 @@ pub fn write_string_list_to_caller<S: WasmStateCore>(
     header[12..16].copy_from_slice(&0u32.to_le_bytes()); // padding
 
     if let Err(e) = memory.write(&mut *caller, list_ptr, &header) {
-        error!(
+        return Err(anyhow::anyhow!(
             "write_string_list_to_caller: failed to write list header: {}",
             e
-        );
-        return 0;
+        ));
     }
 
     // Write element pointers.
@@ -701,11 +707,12 @@ pub fn write_string_list_to_caller<S: WasmStateCore>(
         let ofs = list_ptr + LIST_HEADER_SIZE + i * ELEM_PTR_SIZE;
         let bytes = (elem_ptr as u32).to_le_bytes();
         if let Err(e) = memory.write(&mut *caller, ofs, &bytes) {
-            error!(
+            return Err(anyhow::anyhow!(
                 "write_string_list_to_caller: failed to write element ptr {} at ofs {}: {}",
-                i, ofs, e
-            );
-            return 0;
+                i,
+                ofs,
+                e
+            ));
         }
     }
 
@@ -713,7 +720,7 @@ pub fn write_string_list_to_caller<S: WasmStateCore>(
         "write_string_list_to_caller: wrote list of {} string(s) at ptr={}",
         num_parts, list_ptr
     );
-    list_ptr as i32
+    Ok(list_ptr as i32)
 }
 
 /// Read a length-prefixed byte array from WASM memory (from raw data slice)

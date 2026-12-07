@@ -81,6 +81,7 @@ fn run() -> ExitCode {
     let router = create_shared_router();
     let state = WasmState::new(router);
     let mut store = Store::new(&engine, state);
+    host_bridge::install_alloc_trap_hook(&mut store);
 
     let instance = match linker.instantiate(&mut store, &module) {
         Ok(i) => i,

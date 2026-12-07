@@ -27,7 +27,8 @@ use crate::error::{RuntimeError, RuntimeResult};
 use crate::router::HttpMethod;
 use crate::session::parse_cookies;
 use crate::wasm::{
-    IslandEntry, McpBridgeState, McpPendingRequest, McpTransport, TestResponse, WasmState,
+    IslandEntry, McpBridgeState, McpPendingRequest, McpTransport, RequestContext, TestResponse,
+    WasmState,
 };
 use host_bridge::{read_raw_string, read_string_from_caller, write_string_to_caller};
 use tracing::{debug, error, info, warn};
@@ -510,7 +511,7 @@ fn register_http_server_functions(linker: &mut Linker<WasmState>) -> RuntimeResu
 
 /// Register `server:` block runtime-config bridges:
 /// `_http_listen_on`, `_cors_configure`, `_rate_limit_configure`,
-/// `_http_set_global_error_handler`. These write to the shared
+/// `_http_set_global_error_handler`, `_security_configure`. These write to the shared
 /// `SharedRuntimeConfig` that the server reads after WASM init to build the
 /// axum router.
 fn register_server_config_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
@@ -658,6 +659,33 @@ fn register_server_config_functions(linker: &mut Linker<WasmState>) -> RuntimeRe
             0
         }
     );
+
+    // _security_configure - `security: csp:` from `start:` (gap SRV-45).
+    // Afterwards every response whose Content-Type is text/html carries
+    // `Content-Security-Policy: <csp>` unless the handler set that header
+    // itself. An empty policy turns it off. Returns 0, or -1 when the
+    // policy cannot be read or is not a valid header value.
+    register_bridge_fn!(linker, "_security_configure", |mut caller: Caller<
+        '_,
+        WasmState,
+    >,
+                                                        csp_ptr: i32,
+                                                        csp_len: i32|
+     -> i32 {
+        let Some(csp) = read_raw_string(&mut caller, csp_ptr, csp_len) else {
+            error!("_security_configure: cannot read the policy");
+            return -1;
+        };
+        let csp = csp.trim().to_string();
+        if axum::http::HeaderValue::from_str(&csp).is_err() {
+            error!("_security_configure: the policy is not a valid header value");
+            return -1;
+        }
+        info!("_security_configure: content-security-policy={:?}", csp);
+        caller.data().runtime_config.write().content_security_policy =
+            (!csp.is_empty()).then_some(csp);
+        0
+    });
 
     Ok(())
 }
@@ -1329,7 +1357,111 @@ fn register_request_context_functions(linker: &mut Linker<WasmState>) -> Runtime
         if has { 1 } else { 0 }
     });
 
+    // _req_header_names() / _req_cookie_names() / _req_form_names() -> string:
+    // the names present in the current request, in request order, without
+    // duplicates, joined by "\n"; "" when there are none or no request is
+    // active. The plugin builds `req.headers` / `req.cookies` / `req.form`
+    // from them with `_req_header` / `_req_cookie` / `_req_body_field`.
+    register_bridge_fn!(linker, "_req_header_names", |mut caller: Caller<
+        '_,
+        WasmState,
+    >|
+     -> i32 {
+        let names = caller
+            .data()
+            .request_context
+            .as_ref()
+            .map(request_header_names)
+            .unwrap_or_default();
+        write_string_to_caller(&mut caller, &names.join("\n"))
+    });
+    register_bridge_fn!(linker, "_req_cookie_names", |mut caller: Caller<
+        '_,
+        WasmState,
+    >|
+     -> i32 {
+        let names = caller
+            .data()
+            .request_context
+            .as_ref()
+            .map(request_cookie_names)
+            .unwrap_or_default();
+        write_string_to_caller(&mut caller, &names.join("\n"))
+    });
+    register_bridge_fn!(linker, "_req_form_names", |mut caller: Caller<
+        '_,
+        WasmState,
+    >|
+     -> i32 {
+        let names = caller
+            .data()
+            .request_context
+            .as_ref()
+            .map(request_form_names)
+            .unwrap_or_default();
+        write_string_to_caller(&mut caller, &names.join("\n"))
+    });
+
     Ok(())
+}
+
+/// Keep the first occurrence of each name; drop names that cannot be
+/// listed one per line (empty, or containing a line feed).
+fn unique_names(names: impl Iterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in names {
+        if !name.is_empty() && !name.contains('\n') && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// Header names of the request as `_req_header` matches them (lower case:
+/// `_req_header` ignores case).
+pub fn request_header_names(ctx: &RequestContext) -> Vec<String> {
+    unique_names(ctx.headers.iter().map(|(k, _)| k.to_lowercase()))
+}
+
+/// Cookie names of the request's `Cookie` header, as `_req_cookie` takes
+/// them.
+pub fn request_cookie_names(ctx: &RequestContext) -> Vec<String> {
+    let Some((_, header)) = ctx
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+    else {
+        return Vec::new();
+    };
+    unique_names(header.split(';').filter_map(|part| {
+        part.split_once('=')
+            .map(|(name, _)| name.trim().to_string())
+    }))
+}
+
+/// Field names of the request body as `_req_body_field` takes them: the
+/// keys of a form-urlencoded body, or of a JSON object body.
+pub fn request_form_names(ctx: &RequestContext) -> Vec<String> {
+    let form = ctx
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .is_some_and(|(_, v)| {
+            v.to_lowercase()
+                .contains("application/x-www-form-urlencoded")
+        });
+    if form {
+        unique_names(
+            url::form_urlencoded::parse(ctx.body.as_bytes())
+                .into_owned()
+                .map(|(k, _)| k),
+        )
+    } else {
+        match serde_json::from_str::<serde_json::Value>(&ctx.body) {
+            Ok(serde_json::Value::Object(map)) => unique_names(map.keys().cloned()),
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// Register session management functions (_session_store, _session_get, _session_delete, etc.)
@@ -2893,11 +3025,7 @@ fn register_response_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<
         |mut caller: Caller<'_, WasmState>, filename_ptr: i32, filename_len: i32| {
             let filename =
                 read_raw_string(&mut caller, filename_ptr, filename_len).unwrap_or_default();
-            let value = if filename.is_empty() {
-                "attachment".to_string()
-            } else {
-                format!("attachment; filename=\"{}\"", filename.replace('"', "\\\""))
-            };
+            let value = content_disposition_attachment(&filename);
             debug!("_res_download: Content-Disposition: {}", value);
             caller
                 .data_mut()
@@ -5526,6 +5654,69 @@ fn register_browser_stub_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
     Ok(())
 }
 
+/// The `Content-Disposition` value `_res_download(filename)` sets (gap
+/// SRV-19). A name of printable ASCII other than `"` and `\` keeps the
+/// plain form `attachment; filename="<name>"`. Any other name gets the
+/// RFC 6266 form: an ASCII fallback (non-ASCII, control characters, `"` and
+/// `\` replaced by `_`) plus `filename*=UTF-8''<percent-encoded UTF-8>`.
+/// (The plugin rejects empty names and names with `/`, `\` or control
+/// characters before the call; an empty name still gives `attachment`.)
+pub fn content_disposition_attachment(filename: &str) -> String {
+    if filename.is_empty() {
+        return "attachment".to_string();
+    }
+    let plain = filename
+        .bytes()
+        .all(|b| (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\');
+    if plain {
+        return format!("attachment; filename=\"{}\"", filename);
+    }
+    let fallback: String = filename
+        .chars()
+        .map(|c| {
+            if c.is_ascii() && !c.is_ascii_control() && c != '"' && c != '\\' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    // RFC 5987 attr-char: ALPHA / DIGIT / "!#$&+-.^_`|~"; everything else
+    // is percent-encoded byte by byte.
+    let mut encoded = String::with_capacity(filename.len() * 3);
+    for b in filename.bytes() {
+        if b.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&b) {
+            encoded.push(b as char);
+        } else {
+            encoded.push_str(&format!("%{:02X}", b));
+        }
+    }
+    format!(
+        "attachment; filename=\"{}\"; filename*=UTF-8''{}",
+        fallback, encoded
+    )
+}
+
+/// The Message-ID `_email_send` puts on a message: `<uuid-v4@domain>`, the
+/// domain being the part after `@` of the sender address (`localhost` when
+/// it has none).
+pub fn email_message_id(from: &str) -> String {
+    let domain = from
+        .parse::<lettre::message::Mailbox>()
+        .map(|m| m.email.domain().to_string())
+        .unwrap_or_else(|_| {
+            from.rsplit_once('@')
+                .map(|(_, d)| d.trim().trim_end_matches('>').trim().to_string())
+                .unwrap_or_default()
+        });
+    let domain = if domain.is_empty() {
+        "localhost".to_string()
+    } else {
+        domain
+    };
+    format!("<{}@{}>", uuid::Uuid::new_v4(), domain)
+}
+
 /// Register email bridge functions: _email_configure, _email_send, _email_last_error
 fn register_email_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
     use crate::wasm::SmtpConfig;
@@ -5571,7 +5762,8 @@ fn register_email_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()>
 
     // _email_send — send an email via SMTP
     // Args: to(ptr,len), subject(ptr,len), html(ptr,len), text(ptr,len), from_override(ptr,len)
-    // Returns: 1 on success, 0 on failure
+    // Returns: string — the Message-ID set on the message on success, "" on
+    // failure with the reason in `_email_last_error` (gap SRV-36).
     register_bridge_fn!(linker, "_email_send", |mut caller: Caller<
         '_,
         WasmState,
@@ -5599,8 +5791,9 @@ fn register_email_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()>
                 Some(c) => c,
                 None => {
                     error!("_email_send: SMTP not configured — call email.configure first");
+                    drop(guard);
                     caller.data().smtp_state.lock().last_error = "SMTP not configured".to_string();
-                    return 0;
+                    return write_string_to_caller(&mut caller, "");
                 }
             }
         };
@@ -5610,6 +5803,7 @@ fn register_email_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()>
         } else {
             &from_override
         };
+        let message_id = email_message_id(from_addr);
 
         let result = tokio::task::block_in_place(|| {
             use lettre::message::{MultiPart, SinglePart, header::ContentType};
@@ -5626,6 +5820,7 @@ fn register_email_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()>
                     Err(e) => return Err(format!("Invalid to address '{}': {}", to, e)),
                 })
                 .subject(subject.clone())
+                .message_id(Some(message_id.clone()))
                 .multipart(
                     MultiPart::alternative()
                         .singlepart(
@@ -5664,14 +5859,14 @@ fn register_email_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()>
 
         match result {
             Ok(()) => {
-                debug!("_email_send: sent to {}", to);
+                debug!("_email_send: sent to {} as {}", to, message_id);
                 caller.data().smtp_state.lock().last_error = String::new();
-                1
+                write_string_to_caller(&mut caller, &message_id)
             }
             Err(e) => {
                 error!("_email_send: {}", e);
                 caller.data().smtp_state.lock().last_error = e;
-                0
+                write_string_to_caller(&mut caller, "")
             }
         }
     });
@@ -5692,14 +5887,14 @@ fn register_email_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()>
 
 /// Register WebSocket bridge functions for LIVE endpoint handlers.
 ///
-/// These 9 functions implement the WebSocket server contract defined in
+/// These 8 functions implement the WebSocket server contract defined in
 /// `foundation/management/cross-component-prompts/websocket-server-runtime-implementation.md`.
 ///
 /// ## Parameter conventions
 ///
 /// - String parameters use raw `(ptr: i32, len: i32)` pairs — consistent with all
 ///   other Layer 3 bridge functions.
-/// - `clientId` is `i64` (registry designator `"i64"`).
+/// - Connection ids are UUIDv4 text (`string`), from `_ws_conn_id`.
 /// - Return strings use the length-prefixed format via `write_string_to_caller`.
 fn register_websocket_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
     use crate::websocket;
@@ -5786,29 +5981,76 @@ fn register_websocket_functions(linker: &mut Linker<WasmState>) -> RuntimeResult
         )
         .map_err(|e| RuntimeError::wasm(format!("Failed to define _http_ws_route: {}", e)))?;
 
+    // Connection ids are UUIDv4 text (gaps SRV-31, SRV-32, SRV-33). String
+    // parameters are (ptr, len) pairs; results are i32 status codes.
+    fn block_on<F: std::future::Future>(f: F) -> F::Output {
+        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(f))
+    }
+
     // -----------------------------------------------------------------------
-    // _ws_send — send a text message to a specific client
-    // Signature: (clientId: i64, msg_ptr: i32, msg_len: i32) -> void
-    // (clientId is i64 per function-registry.toml.)
+    // _ws_conn_id — id of the connection whose handler is running
+    // Signature: () -> string ("" outside a LIVE handler)
     // -----------------------------------------------------------------------
-    register_bridge_fn!(
-        linker,
-        "_ws_send",
-        |mut caller: Caller<'_, WasmState>, client_id: i64, msg_ptr: i32, msg_len: i32| {
-            let message = match read_raw_string(&mut caller, msg_ptr, msg_len) {
-                Some(s) => s,
-                None => {
-                    error!("_ws_send: Failed to read message");
-                    return;
-                }
-            };
-            let ws_state = caller.data().ws_state.clone();
-            tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current()
-                    .block_on(websocket::ws_send(&ws_state, client_id, message))
-            });
-        }
-    );
+    register_bridge_fn!(linker, "_ws_conn_id", |mut caller: Caller<
+        '_,
+        WasmState,
+    >|
+     -> i32 {
+        let id = websocket::current_connection_id();
+        write_string_to_caller(&mut caller, &id)
+    });
+
+    // -----------------------------------------------------------------------
+    // _ws_send_to — send a text message to one connection
+    // Signature: (id: string, message: string) -> i32
+    // 0 sent, -1 unknown or closed connection
+    // -----------------------------------------------------------------------
+    register_bridge_fn!(linker, "_ws_send_to", |mut caller: Caller<
+        '_,
+        WasmState,
+    >,
+                                                id_ptr: i32,
+                                                id_len: i32,
+                                                msg_ptr: i32,
+                                                msg_len: i32|
+     -> i32 {
+        let (Some(id), Some(message)) = (
+            read_raw_string(&mut caller, id_ptr, id_len),
+            read_raw_string(&mut caller, msg_ptr, msg_len),
+        ) else {
+            error!("_ws_send_to: cannot read the arguments");
+            return -1;
+        };
+        let ws_state = caller.data().ws_state.clone();
+        block_on(websocket::ws_send_to(&ws_state, &id, message))
+    });
+
+    // -----------------------------------------------------------------------
+    // _ws_close_client — close one connection with a code and a reason
+    // Signature: (id: string, code: i64, reason: string) -> i32
+    // 0 ok, -1 unknown id, -2 invalid code (1000 or 3000–4999) or reason
+    // longer than 123 bytes
+    // -----------------------------------------------------------------------
+    register_bridge_fn!(linker, "_ws_close_client", |mut caller: Caller<
+        '_,
+        WasmState,
+    >,
+                                                     id_ptr: i32,
+                                                     id_len: i32,
+                                                     code: i64,
+                                                     reason_ptr: i32,
+                                                     reason_len: i32|
+     -> i32 {
+        let (Some(id), Some(reason)) = (
+            read_raw_string(&mut caller, id_ptr, id_len),
+            read_raw_string(&mut caller, reason_ptr, reason_len),
+        ) else {
+            error!("_ws_close_client: cannot read the arguments");
+            return -1;
+        };
+        let ws_state = caller.data().ws_state.clone();
+        block_on(websocket::ws_close_client(&ws_state, &id, code, reason))
+    });
 
     // -----------------------------------------------------------------------
     // _ws_broadcast — broadcast a message to all clients in a room
@@ -5837,37 +6079,8 @@ fn register_websocket_functions(linker: &mut Linker<WasmState>) -> RuntimeResult
                 }
             };
             let ws_state = caller.data().ws_state.clone();
-            tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current()
-                    .block_on(websocket::ws_room_broadcast(&ws_state, &room, message))
-            });
+            block_on(websocket::ws_room_broadcast(&ws_state, &room, message));
         }
-    );
-
-    // -----------------------------------------------------------------------
-    // _ws_close — close a specific client connection (code 1000)
-    // Signature: (clientId: i64) -> void (per function-registry.toml)
-    // -----------------------------------------------------------------------
-    register_bridge_fn!(
-        linker,
-        "_ws_close",
-        |caller: Caller<'_, WasmState>, client_id: i64| {
-            let ws_state = caller.data().ws_state.clone();
-            tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current()
-                    .block_on(websocket::ws_close(&ws_state, client_id))
-            });
-        }
-    );
-
-    // -----------------------------------------------------------------------
-    // _ws_client_id — get the current WebSocket client ID from task-local context
-    // Signature: () -> i64 (per function-registry.toml)
-    // -----------------------------------------------------------------------
-    register_bridge_fn!(
-        linker,
-        "_ws_client_id",
-        |_caller: Caller<'_, WasmState>| -> i64 { websocket::current_client_id() }
     );
 
     // -----------------------------------------------------------------------
@@ -5884,87 +6097,54 @@ fn register_websocket_functions(linker: &mut Linker<WasmState>) -> RuntimeResult
     });
 
     // -----------------------------------------------------------------------
-    // _ws_room_join — add a client to a room
-    // Signature: (clientId: i64, room_ptr: i32, room_len: i32) -> void
-    // (clientId is i64 per function-registry.toml.)
+    // _ws_room_add — put a connection in a room
+    // Signature: (id: string, room: string) -> i32
+    // 0 ok, -1 unknown id, -2 empty room name
     // -----------------------------------------------------------------------
-    register_bridge_fn!(
-        linker,
-        "_ws_room_join",
-        |mut caller: Caller<'_, WasmState>, client_id: i64, room_ptr: i32, room_len: i32| {
-            let room = match read_raw_string(&mut caller, room_ptr, room_len) {
-                Some(s) => s,
-                None => {
-                    error!("_ws_room_join: Failed to read room name");
-                    return;
-                }
-            };
-            let ws_state = caller.data().ws_state.clone();
-            tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current()
-                    .block_on(websocket::ws_room_join(&ws_state, client_id, room))
-            });
-        }
-    );
+    register_bridge_fn!(linker, "_ws_room_add", |mut caller: Caller<
+        '_,
+        WasmState,
+    >,
+                                                 id_ptr: i32,
+                                                 id_len: i32,
+                                                 room_ptr: i32,
+                                                 room_len: i32|
+     -> i32 {
+        let (Some(id), Some(room)) = (
+            read_raw_string(&mut caller, id_ptr, id_len),
+            read_raw_string(&mut caller, room_ptr, room_len),
+        ) else {
+            error!("_ws_room_add: cannot read the arguments");
+            return -1;
+        };
+        let ws_state = caller.data().ws_state.clone();
+        block_on(websocket::ws_room_add(&ws_state, &id, &room))
+    });
 
     // -----------------------------------------------------------------------
-    // _ws_room_leave — remove a client from a room
-    // Signature: (clientId: i64, room_ptr: i32, room_len: i32) -> void
-    // (clientId is i64 per function-registry.toml.)
+    // _ws_room_remove — take a connection out of a room
+    // Signature: (id: string, room: string) -> i32
+    // 1 it was in the room (removed), 0 it was not, -1 unknown id
     // -----------------------------------------------------------------------
-    register_bridge_fn!(
-        linker,
-        "_ws_room_leave",
-        |mut caller: Caller<'_, WasmState>, client_id: i64, room_ptr: i32, room_len: i32| {
-            let room = match read_raw_string(&mut caller, room_ptr, room_len) {
-                Some(s) => s,
-                None => {
-                    error!("_ws_room_leave: Failed to read room name");
-                    return;
-                }
-            };
-            let ws_state = caller.data().ws_state.clone();
-            tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current()
-                    .block_on(websocket::ws_room_leave(&ws_state, client_id, &room))
-            });
-        }
-    );
-
-    // -----------------------------------------------------------------------
-    // _ws_room_broadcast — broadcast to all clients in a room (alias for _ws_broadcast)
-    // Registered separately so both `ws.broadcast` and `ws.roomBroadcast` resolve.
-    // Signature: (room_ptr: i32, room_len: i32, msg_ptr: i32, msg_len: i32) -> void
-    // -----------------------------------------------------------------------
-    register_bridge_fn!(
-        linker,
-        "_ws_room_broadcast",
-        |mut caller: Caller<'_, WasmState>,
-         room_ptr: i32,
-         room_len: i32,
-         msg_ptr: i32,
-         msg_len: i32| {
-            let room = match read_raw_string(&mut caller, room_ptr, room_len) {
-                Some(s) => s,
-                None => {
-                    error!("_ws_room_broadcast: Failed to read room");
-                    return;
-                }
-            };
-            let message = match read_raw_string(&mut caller, msg_ptr, msg_len) {
-                Some(s) => s,
-                None => {
-                    error!("_ws_room_broadcast: Failed to read message");
-                    return;
-                }
-            };
-            let ws_state = caller.data().ws_state.clone();
-            tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current()
-                    .block_on(websocket::ws_room_broadcast(&ws_state, &room, message))
-            });
-        }
-    );
+    register_bridge_fn!(linker, "_ws_room_remove", |mut caller: Caller<
+        '_,
+        WasmState,
+    >,
+                                                    id_ptr: i32,
+                                                    id_len: i32,
+                                                    room_ptr: i32,
+                                                    room_len: i32|
+     -> i32 {
+        let (Some(id), Some(room)) = (
+            read_raw_string(&mut caller, id_ptr, id_len),
+            read_raw_string(&mut caller, room_ptr, room_len),
+        ) else {
+            error!("_ws_room_remove: cannot read the arguments");
+            return -1;
+        };
+        let ws_state = caller.data().ws_state.clone();
+        block_on(websocket::ws_room_remove(&ws_state, &id, &room))
+    });
 
     Ok(())
 }

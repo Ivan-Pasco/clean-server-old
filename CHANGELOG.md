@@ -5,6 +5,55 @@ All notable changes to Clean Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.139] — server library slice 5.1 (breaking)
+
+### Fixed
+
+- A host function whose allocation fails (the module's `malloc` traps when
+  memory cannot grow) now makes the call trap with the module's message
+  instead of returning a value: `_json_decode_v2` no longer returns the
+  parse-failure sentinel 0 (so `onError` does not treat running out of
+  memory as invalid JSON), and every string/bytes/list result written
+  through `write_string_to_caller` / `write_bytes_to_caller` /
+  `write_string_list_to_caller` traps instead of handing back address 0.
+  Hosts install `host_bridge::install_alloc_trap_hook` on each store.
+  (#40)
+- `_email_send` no longer deadlocks when SMTP is not configured.
+
+### Changed (behavior)
+
+- Raised errors vs traps (gap SRV-46): before each handler call the server
+  clears the module's `__raised_error` export. When a route handler fails
+  and bit 0 is set, `handle:` runs with `X-Clean-Error` = the error's own
+  message; when it is clear (a trap) `handle:` is never called, the trap
+  and backtrace are logged and the client gets the 500 envelope. Modules
+  without the export keep the old behavior.
+- CORS is closed by default (gap SRV-42): without a `cors:` block
+  (`_cors_configure`) no CORS headers are sent. `--no-cors` also ignores a
+  declared block.
+- `_res_download` (gap SRV-19): names that are not plain printable ASCII
+  (or contain `"` / `\`) get the RFC 6266 `filename*=UTF-8''...` form with
+  an ASCII fallback; plain names keep the exact old header.
+
+### Added
+
+- `_security_configure(csp)` (gap SRV-45): `Content-Security-Policy` on
+  every `text/html` response that does not set it.
+- `_req_header_names`, `_req_cookie_names`, `_req_form_names`: the names in
+  the current request, one per line; `_req_has_query` is now in the
+  registry.
+
+### Changed (ABI-breaking)
+
+- `_email_send` returns a string: the Message-ID it set
+  (`<uuid-v4@sender-domain>`), `""` on failure (gap SRV-36).
+- WebSocket connection ids are UUIDv4 text (gaps SRV-31..33). Removed
+  `_ws_send`, `_ws_close`, `_ws_client_id`, `_ws_room_join`,
+  `_ws_room_leave`, `_ws_room_broadcast`; added `_ws_conn_id`,
+  `_ws_send_to`, `_ws_close_client` (code 1000 or 3000-4999, reason up to
+  123 bytes), `_ws_room_add`, `_ws_room_remove`, all with result codes.
+  Needs frame.server built for these bridges.
+
 ## [1.9.138] — `_json_get` removed (breaking)
 
 ### Removed (ABI-breaking)

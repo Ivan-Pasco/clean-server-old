@@ -14,7 +14,7 @@ serde_json = { version = "1.0", features = ["preserve_order"] }
 anyhow = "1.0"
 thiserror = "1.0"
 async-trait = "0.1"
-wasmtime = "26.0"
+wasmtime = { version = "26.0", features = ["call-hook"] }
 
 # Database
 sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "postgres", "sqlite", "mysql", "uuid", "chrono", "json"] }

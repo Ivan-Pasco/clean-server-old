@@ -155,9 +155,26 @@ pub struct WasmMemory {
     /// bridges. Each entry snapshots `offset` at push time; pop rewinds the
     /// offset to the saved value, reclaiming all allocations made in between.
     arena_marks: Vec<usize>,
+    /// An allocation a host function could not make (the module's `malloc`
+    /// trapped or failed). The store's call hook turns it into a trap when
+    /// the host function returns — see `install_alloc_trap_hook`.
+    failed_allocation: Option<anyhow::Error>,
 }
 
 impl WasmMemory {
+    /// Remember that a host function could not allocate. The first failure
+    /// wins: it is the one that stops the call.
+    pub fn record_failed_allocation(&mut self, err: anyhow::Error) {
+        if self.failed_allocation.is_none() {
+            self.failed_allocation = Some(err);
+        }
+    }
+
+    /// Take the recorded allocation failure, if any.
+    pub fn take_failed_allocation(&mut self) -> Option<anyhow::Error> {
+        self.failed_allocation.take()
+    }
+
     /// Create a new memory manager with default 64KB initial offset
     pub fn new() -> Self {
         Self::with_initial_offset(65536)
@@ -172,6 +189,7 @@ impl WasmMemory {
             grow_count: 0,
             peak_offset: initial_offset,
             arena_marks: Vec::new(),
+            failed_allocation: None,
         }
     }
 

@@ -29,12 +29,12 @@
 //! └──────────────────────┘
 //! ```
 //!
-//! ## ClientId
+//! ## Connection id
 //!
-//! Every WebSocket connection receives a unique `i64` client ID (auto-incrementing
-//! starting at 1). The ID is stored in a `tokio::task_local!` before each WASM
-//! handler invocation so the `_ws_client_id` bridge function can retrieve it
-//! without parameters.
+//! Every WebSocket connection receives a random UUIDv4 id as text (gap
+//! SRV-31: ids are not guessable and do not repeat across restarts). The id
+//! is stored in a `tokio::task_local!` before each WASM handler invocation
+//! so the `_ws_conn_id` bridge function can retrieve it without parameters.
 //!
 //! ## Heartbeat
 //!
@@ -47,7 +47,6 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures::{SinkExt, StreamExt};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
 use tokio::sync::{RwLock, mpsc};
 use tokio::time::{Duration, Instant};
 use tracing::{debug, info, warn};
@@ -56,12 +55,9 @@ use tracing::{debug, info, warn};
 // Client ID
 // ---------------------------------------------------------------------------
 
-/// Global auto-incrementing counter for WebSocket connection IDs.
-static NEXT_CLIENT_ID: AtomicI64 = AtomicI64::new(1);
-
-/// Allocate the next unique client ID.
-pub fn next_client_id() -> i64 {
-    NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed)
+/// A new connection id: a random UUIDv4 as text.
+pub fn new_connection_id() -> String {
+    uuid::Uuid::new_v4().to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -69,18 +65,18 @@ pub fn next_client_id() -> i64 {
 // ---------------------------------------------------------------------------
 
 tokio::task_local! {
-    /// Client ID of the WebSocket connection currently being dispatched.
-    pub static WS_CLIENT_ID: i64;
+    /// Id of the WebSocket connection whose handler is running.
+    pub static WS_CONN_ID: String;
 
     /// Payload of the message that triggered the current `onMessage` invocation.
     /// Empty string when called from `onConnect` or `onClose`.
     pub static WS_MESSAGE: String;
 }
 
-/// Retrieve the current WebSocket client ID from task-local storage.
-/// Returns `0` when called outside a WebSocket handler context.
-pub fn current_client_id() -> i64 {
-    WS_CLIENT_ID.try_with(|id| *id).unwrap_or(0)
+/// The id of the connection whose handler is running; `""` outside a LIVE
+/// handler.
+pub fn current_connection_id() -> String {
+    WS_CONN_ID.try_with(|id| id.clone()).unwrap_or_default()
 }
 
 /// Retrieve the current inbound message payload from task-local storage.
@@ -98,8 +94,8 @@ pub fn current_message() -> String {
 pub enum WsCommand {
     /// Send a UTF-8 text frame to the client.
     Text(String),
-    /// Send a WebSocket Close frame with code 1000 and remove the connection.
-    Close,
+    /// Send a WebSocket Close frame with this code and reason, then stop.
+    Close(u16, String),
 }
 
 /// Sender half of the per-connection command channel.
@@ -136,10 +132,10 @@ pub struct WsRouteHandlers {
 
 /// All mutable WebSocket server state — one instance per server.
 pub struct WsState {
-    /// Active connections: client_id → entry.
-    pub connections: HashMap<i64, ConnectionEntry>,
-    /// Room registry: room_name → set of client_ids.
-    pub rooms: HashMap<String, HashSet<i64>>,
+    /// Active connections: connection id → entry.
+    pub connections: HashMap<String, ConnectionEntry>,
+    /// Room registry: room_name → set of connection ids.
+    pub rooms: HashMap<String, HashSet<String>>,
     /// Route registry: URL path → WASM handler names.
     pub routes: HashMap<String, WsRouteHandlers>,
 }
@@ -198,7 +194,7 @@ pub async fn register_ws_route(
 /// 4. On close or error, removes the connection and calls `onClose`.
 pub async fn ws_handle_connection(
     ws_socket: WebSocket,
-    client_id: i64,
+    client_id: String,
     handlers: WsRouteHandlers,
     request_ctx: RequestContext,
     auth_ctx: Option<AuthContext>,
@@ -214,7 +210,7 @@ pub async fn ws_handle_connection(
     {
         let mut state = ws_state.write().await;
         state.connections.insert(
-            client_id,
+            client_id.clone(),
             ConnectionEntry {
                 sender: tx,
                 last_activity: Instant::now(),
@@ -234,11 +230,11 @@ pub async fn ws_handle_connection(
                         break;
                     }
                 }
-                WsCommand::Close => {
+                WsCommand::Close(code, reason) => {
                     let _ = ws_sender
                         .send(Message::Close(Some(CloseFrame {
-                            code: axum::extract::ws::close_code::NORMAL,
-                            reason: "Normal Closure".into(),
+                            code,
+                            reason: reason.into(),
                         })))
                         .await;
                     break;
@@ -253,7 +249,7 @@ pub async fn ws_handle_connection(
         &handlers.on_connect,
         &request_ctx,
         &auth_ctx,
-        client_id,
+        &client_id,
         "",
     )
     .await;
@@ -276,7 +272,7 @@ pub async fn ws_handle_connection(
                     &handlers.on_message,
                     &request_ctx,
                     &auth_ctx,
-                    client_id,
+                    &client_id,
                     &payload,
                 )
                 .await;
@@ -322,7 +318,7 @@ pub async fn ws_handle_connection(
         &handlers.on_close,
         &request_ctx,
         &auth_ctx,
-        client_id,
+        &client_id,
         "",
     )
     .await;
@@ -331,7 +327,7 @@ pub async fn ws_handle_connection(
     writer_handle.abort();
 
     // Remove from connection map and all rooms.
-    remove_client(&ws_state, client_id).await;
+    remove_client(&ws_state, &client_id).await;
 
     info!("WebSocket client {} cleaned up", client_id);
 }
@@ -343,7 +339,7 @@ async fn call_wasm_ws_handler(
     handler_name: &str,
     request_ctx: &RequestContext,
     auth_ctx: &Option<AuthContext>,
-    client_id: i64,
+    client_id: &str,
     message: &str,
 ) {
     let wasm_clone = wasm.clone();
@@ -352,11 +348,10 @@ async fn call_wasm_ws_handler(
     let h_name = handler_name.to_string();
     let msg = message.to_string();
 
+    let conn_id = client_id.to_string();
     let result = tokio::task::spawn_blocking(move || {
-        WS_CLIENT_ID.sync_scope(client_id, || {
-            WS_MESSAGE.sync_scope(msg, || {
-                wasm_clone.call_handler_ws(&h_name, req, auth, client_id)
-            })
+        WS_CONN_ID.sync_scope(conn_id, || {
+            WS_MESSAGE.sync_scope(msg, || wasm_clone.call_handler_ws(&h_name, req, auth))
         })
     })
     .await;
@@ -379,16 +374,16 @@ async fn call_wasm_ws_handler(
 }
 
 /// Remove a client from the connection map and all rooms it belongs to.
-pub async fn remove_client(ws_state: &SharedWsState, client_id: i64) {
+pub async fn remove_client(ws_state: &SharedWsState, client_id: &str) {
     let mut state = ws_state.write().await;
-    state.connections.remove(&client_id);
+    state.connections.remove(client_id);
 
     // Remove from all rooms and prune empty rooms.
     let empty_rooms: Vec<String> = state
         .rooms
         .iter_mut()
         .filter_map(|(room, members)| {
-            members.remove(&client_id);
+            members.remove(client_id);
             if members.is_empty() {
                 Some(room.clone())
             } else {
@@ -430,13 +425,13 @@ pub fn start_heartbeat_task(ws_state: SharedWsState, wasm: Arc<WasmInstance>) {
 
             let now = Instant::now();
 
-            let (live_senders, dead_clients): (Vec<WsSender>, Vec<i64>) = {
+            let (live_senders, dead_clients): (Vec<WsSender>, Vec<String>) = {
                 let state = ws_state.read().await;
                 let mut live = Vec::new();
                 let mut dead = Vec::new();
-                for (&id, entry) in &state.connections {
+                for (id, entry) in &state.connections {
                     if now.duration_since(entry.last_activity) > ACTIVITY_DEADLINE {
-                        dead.push(id);
+                        dead.push(id.clone());
                     } else {
                         live.push(entry.sender.clone());
                     }
@@ -472,19 +467,22 @@ pub fn start_heartbeat_task(ws_state: SharedWsState, wasm: Arc<WasmInstance>) {
                 {
                     let state = ws_state.read().await;
                     if let Some(entry) = state.connections.get(&client_id) {
-                        let _ = entry.sender.send(WsCommand::Close);
+                        let _ = entry.sender.send(WsCommand::Close(
+                            axum::extract::ws::close_code::AWAY,
+                            "Going Away".to_string(),
+                        ));
                     }
                 }
 
                 // Remove client before calling onClose so bridge functions see
-                // a clean state (e.g., _ws_send to a closed client is a no-op).
-                remove_client(&ws_state, client_id).await;
+                // a clean state (e.g., _ws_send_to a closed connection returns -1).
+                remove_client(&ws_state, &client_id).await;
 
                 // Fire onClose in WASM.
                 if let Some(h_name) = on_close_name {
                     let wasm_clone = wasm.clone();
                     tokio::task::spawn_blocking(move || {
-                        WS_CLIENT_ID.sync_scope(client_id, || {
+                        WS_CONN_ID.sync_scope(client_id, || {
                             WS_MESSAGE.sync_scope(String::new(), || {
                                 let req = RequestContext {
                                     method: "LIVE".to_string(),
@@ -496,7 +494,7 @@ pub fn start_heartbeat_task(ws_state: SharedWsState, wasm: Arc<WasmInstance>) {
                                     query: std::collections::HashMap::new(),
                                     peer_addr: None,
                                 };
-                                let _ = wasm_clone.call_handler_ws(&h_name, req, None, client_id);
+                                let _ = wasm_clone.call_handler_ws(&h_name, req, None);
                             })
                         })
                     });
@@ -510,23 +508,53 @@ pub fn start_heartbeat_task(ws_state: SharedWsState, wasm: Arc<WasmInstance>) {
 // Bridge helpers — thin async wrappers called from the blocking bridge closures
 // ---------------------------------------------------------------------------
 
-/// Send a text message to a specific WebSocket client (no-op if not connected).
-pub async fn ws_send(ws_state: &SharedWsState, client_id: i64, message: String) {
+/// `_ws_send_to`: send a text message to one connection. `0` sent, `-1`
+/// unknown or closed connection.
+pub async fn ws_send_to(ws_state: &SharedWsState, conn_id: &str, message: String) -> i32 {
     let state = ws_state.read().await;
-    if let Some(entry) = state.connections.get(&client_id) {
-        if entry.sender.send(WsCommand::Text(message)).is_err() {
-            debug!("ws_send: client {} channel closed", client_id);
+    match state.connections.get(conn_id) {
+        Some(entry) if entry.sender.send(WsCommand::Text(message)).is_ok() => 0,
+        Some(_) => {
+            debug!("ws_send_to: connection {} is closed", conn_id);
+            -1
         }
-    } else {
-        debug!("ws_send: client {} not found", client_id);
+        None => {
+            debug!("ws_send_to: connection {} not found", conn_id);
+            -1
+        }
     }
 }
 
-/// Close a specific WebSocket client with code 1000 (Normal Closure).
-pub async fn ws_close(ws_state: &SharedWsState, client_id: i64) {
+/// Longest close reason a Close frame can carry (125-byte control frame
+/// payload minus the 2-byte code).
+pub const MAX_CLOSE_REASON_BYTES: usize = 123;
+
+/// Whether `code` may be sent by an application: 1000 (normal closure) or
+/// 3000–4999 (registered and private-use codes).
+pub fn is_application_close_code(code: i64) -> bool {
+    code == 1000 || (3000..=4999).contains(&code)
+}
+
+/// `_ws_close_client`: close one connection with `code` and `reason`. `0`
+/// ok, `-1` unknown id, `-2` invalid code (1000 or 3000–4999 only) or a
+/// reason longer than 123 bytes.
+pub async fn ws_close_client(
+    ws_state: &SharedWsState,
+    conn_id: &str,
+    code: i64,
+    reason: String,
+) -> i32 {
+    if !is_application_close_code(code) || reason.len() > MAX_CLOSE_REASON_BYTES {
+        return -2;
+    }
     let state = ws_state.read().await;
-    if let Some(entry) = state.connections.get(&client_id) {
-        let _ = entry.sender.send(WsCommand::Close);
+    match state.connections.get(conn_id) {
+        Some(entry) => {
+            // A connection whose writer already stopped is closing anyway.
+            let _ = entry.sender.send(WsCommand::Close(code as u16, reason));
+            0
+        }
+        None => -1,
     }
 }
 
@@ -534,8 +562,8 @@ pub async fn ws_close(ws_state: &SharedWsState, client_id: i64) {
 pub async fn ws_room_broadcast(ws_state: &SharedWsState, room: &str, message: String) {
     let state = ws_state.read().await;
     if let Some(members) = state.rooms.get(room) {
-        for &client_id in members {
-            if let Some(entry) = state.connections.get(&client_id)
+        for client_id in members {
+            if let Some(entry) = state.connections.get(client_id)
                 && entry.sender.send(WsCommand::Text(message.clone())).is_err()
             {
                 debug!("ws_room_broadcast: client {} channel closed", client_id);
@@ -546,30 +574,42 @@ pub async fn ws_room_broadcast(ws_state: &SharedWsState, room: &str, message: St
     }
 }
 
-/// Add a client to a room, creating it if it does not exist.
-pub async fn ws_room_join(ws_state: &SharedWsState, client_id: i64, room: String) {
-    ws_state
-        .write()
-        .await
+/// `_ws_room_add`: put a connection in a room, creating the room. `0` ok,
+/// `-1` unknown id, `-2` empty room name.
+pub async fn ws_room_add(ws_state: &SharedWsState, conn_id: &str, room: &str) -> i32 {
+    if room.is_empty() {
+        return -2;
+    }
+    let mut state = ws_state.write().await;
+    if !state.connections.contains_key(conn_id) {
+        return -1;
+    }
+    state
         .rooms
-        .entry(room.clone())
-        .or_insert_with(HashSet::new)
-        .insert(client_id);
-    debug!("ws_room_join: client {} joined '{}'", client_id, room);
+        .entry(room.to_string())
+        .or_default()
+        .insert(conn_id.to_string());
+    debug!("ws_room_add: {} joined '{}'", conn_id, room);
+    0
 }
 
-/// Remove a client from a room, pruning the room when it becomes empty.
-pub async fn ws_room_leave(ws_state: &SharedWsState, client_id: i64, room: &str) {
+/// `_ws_room_remove`: take a connection out of a room, pruning the room
+/// when it becomes empty. `1` it was in the room, `0` it was not, `-1`
+/// unknown id.
+pub async fn ws_room_remove(ws_state: &SharedWsState, conn_id: &str, room: &str) -> i32 {
     let mut state = ws_state.write().await;
-    if let Some(members) = state.rooms.get_mut(room) {
-        members.remove(&client_id);
-        if members.is_empty() {
-            state.rooms.remove(room);
-            debug!("ws_room_leave: room '{}' pruned", room);
-        } else {
-            debug!("ws_room_leave: client {} left '{}'", client_id, room);
-        }
+    if !state.connections.contains_key(conn_id) {
+        return -1;
     }
+    let Some(members) = state.rooms.get_mut(room) else {
+        return 0;
+    };
+    let was_member = members.remove(conn_id);
+    if members.is_empty() {
+        state.rooms.remove(room);
+        debug!("ws_room_remove: room '{}' pruned", room);
+    }
+    i32::from(was_member)
 }
 
 // ---------------------------------------------------------------------------
@@ -578,36 +618,145 @@ pub async fn ws_room_leave(ws_state: &SharedWsState, client_id: i64, room: &str)
 
 #[cfg(test)]
 mod tests {
+    // Updated: convergence decision 04-libraries SRV-31/32/33 — connection
+    // ids are UUID text and the room/send/close helpers return results.
     use super::*;
 
+    /// Register a connection and return its id and the receiving end of its
+    /// command channel.
+    async fn connect(state: &SharedWsState) -> (String, mpsc::UnboundedReceiver<WsCommand>) {
+        let id = new_connection_id();
+        let (tx, rx) = mpsc::unbounded_channel();
+        state.write().await.connections.insert(
+            id.clone(),
+            ConnectionEntry {
+                sender: tx,
+                last_activity: Instant::now(),
+            },
+        );
+        (id, rx)
+    }
+
+    #[test]
+    fn connection_ids_are_distinct_uuid_v4_text() {
+        let a = new_connection_id();
+        let b = new_connection_id();
+        assert_ne!(a, b);
+        for id in [&a, &b] {
+            let parsed = uuid::Uuid::parse_str(id).expect("a UUID");
+            assert_eq!(parsed.get_version_num(), 4);
+            assert_eq!(id.len(), 36);
+        }
+    }
+
     #[tokio::test]
-    async fn test_room_join_leave() {
+    async fn room_add_and_remove() {
         let state = create_shared_ws_state();
+        let (a, _ra) = connect(&state).await;
+        let (b, _rb) = connect(&state).await;
 
-        ws_room_join(&state, 1, "general".to_string()).await;
-        ws_room_join(&state, 2, "general".to_string()).await;
-
+        assert_eq!(ws_room_add(&state, &a, "general").await, 0);
+        assert_eq!(ws_room_add(&state, &b, "general").await, 0);
         {
             let s = state.read().await;
-            assert!(s.rooms["general"].contains(&1));
-            assert!(s.rooms["general"].contains(&2));
+            assert!(s.rooms["general"].contains(&a));
+            assert!(s.rooms["general"].contains(&b));
         }
 
-        ws_room_leave(&state, 1, "general").await;
-
+        assert_eq!(ws_room_remove(&state, &a, "general").await, 1);
+        assert_eq!(ws_room_remove(&state, &a, "general").await, 0);
+        assert_eq!(ws_room_remove(&state, &a, "nowhere").await, 0);
         {
             let s = state.read().await;
-            assert!(!s.rooms["general"].contains(&1));
-            assert!(s.rooms["general"].contains(&2));
+            assert!(!s.rooms["general"].contains(&a));
+            assert!(s.rooms["general"].contains(&b));
         }
 
-        ws_room_leave(&state, 2, "general").await;
+        assert_eq!(ws_room_remove(&state, &b, "general").await, 1);
+        // The room is pruned when empty.
+        assert!(!state.read().await.rooms.contains_key("general"));
+    }
 
-        {
-            let s = state.read().await;
-            // Room should be pruned when empty.
-            assert!(!s.rooms.contains_key("general"));
+    #[tokio::test]
+    async fn room_calls_check_the_id_and_the_room_name() {
+        let state = create_shared_ws_state();
+        let (a, _ra) = connect(&state).await;
+        let unknown = new_connection_id();
+        assert_eq!(ws_room_add(&state, &unknown, "general").await, -1);
+        assert_eq!(ws_room_add(&state, &a, "").await, -2);
+        assert_eq!(ws_room_remove(&state, &unknown, "general").await, -1);
+        assert!(state.read().await.rooms.is_empty());
+    }
+
+    #[tokio::test]
+    async fn send_to_reaches_the_connection_or_reports_minus_one() {
+        let state = create_shared_ws_state();
+        let (a, mut ra) = connect(&state).await;
+        assert_eq!(ws_send_to(&state, &a, "hi".to_string()).await, 0);
+        match ra.recv().await {
+            Some(WsCommand::Text(t)) => assert_eq!(t, "hi"),
+            other => panic!("expected the text, got {:?}", other),
         }
+        assert_eq!(
+            ws_send_to(&state, &new_connection_id(), "x".to_string()).await,
+            -1
+        );
+        // A connection whose writer has gone is closed.
+        drop(ra);
+        assert_eq!(ws_send_to(&state, &a, "late".to_string()).await, -1);
+    }
+
+    #[tokio::test]
+    async fn close_client_sends_code_and_reason() {
+        let state = create_shared_ws_state();
+        let (a, mut ra) = connect(&state).await;
+        assert_eq!(
+            ws_close_client(&state, &a, 4001, "kicked".to_string()).await,
+            0
+        );
+        match ra.recv().await {
+            Some(WsCommand::Close(code, reason)) => {
+                assert_eq!(code, 4001);
+                assert_eq!(reason, "kicked");
+            }
+            other => panic!("expected a close, got {:?}", other),
+        }
+        assert_eq!(ws_close_client(&state, &a, 1000, String::new()).await, 0);
+    }
+
+    #[tokio::test]
+    async fn close_client_rejects_bad_codes_reasons_and_ids() {
+        let state = create_shared_ws_state();
+        let (a, _ra) = connect(&state).await;
+        for code in [0, 999, 1001, 1006, 1011, 2999, 5000, -1] {
+            assert_eq!(
+                ws_close_client(&state, &a, code, String::new()).await,
+                -2,
+                "code {code}"
+            );
+        }
+        assert_eq!(ws_close_client(&state, &a, 3000, String::new()).await, 0);
+        assert_eq!(ws_close_client(&state, &a, 4999, "x".repeat(123)).await, 0);
+        assert_eq!(ws_close_client(&state, &a, 4000, "x".repeat(124)).await, -2);
+        assert_eq!(
+            ws_close_client(&state, &new_connection_id(), 1000, String::new()).await,
+            -1
+        );
+    }
+
+    #[tokio::test]
+    async fn broadcast_reaches_every_member() {
+        let state = create_shared_ws_state();
+        let (a, mut ra) = connect(&state).await;
+        let (b, mut rb) = connect(&state).await;
+        let (_c, mut rc) = connect(&state).await;
+        ws_room_add(&state, &a, "r").await;
+        ws_room_add(&state, &b, "r").await;
+        ws_room_broadcast(&state, "r", "all".to_string()).await;
+        for rx in [&mut ra, &mut rb] {
+            assert!(matches!(rx.recv().await, Some(WsCommand::Text(t)) if t == "all"));
+        }
+        assert!(rc.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -629,25 +778,18 @@ mod tests {
         assert_eq!(h.on_close, "chat_on_close");
     }
 
-    #[test]
-    fn test_client_id_increments() {
-        let id1 = next_client_id();
-        let id2 = next_client_id();
-        assert!(id2 > id1);
-    }
-
     #[tokio::test]
     async fn test_context_defaults_outside_handler() {
-        assert_eq!(current_client_id(), 0);
+        assert_eq!(current_connection_id(), "");
         assert_eq!(current_message(), "");
     }
 
     #[tokio::test]
     async fn test_context_inside_scope() {
-        let id = WS_CLIENT_ID
-            .scope(42_i64, async { current_client_id() })
+        let id = WS_CONN_ID
+            .scope("abc".to_string(), async { current_connection_id() })
             .await;
-        assert_eq!(id, 42);
+        assert_eq!(id, "abc");
 
         let msg = WS_MESSAGE
             .scope("hello".to_string(), async { current_message() })
@@ -658,30 +800,20 @@ mod tests {
     #[tokio::test]
     async fn test_remove_client_from_rooms() {
         let state = create_shared_ws_state();
+        let (a, _ra) = connect(&state).await;
+        let (b, _rb) = connect(&state).await;
 
-        ws_room_join(&state, 10, "alpha".to_string()).await;
-        ws_room_join(&state, 10, "beta".to_string()).await;
-        ws_room_join(&state, 11, "alpha".to_string()).await;
+        ws_room_add(&state, &a, "alpha").await;
+        ws_room_add(&state, &a, "beta").await;
+        ws_room_add(&state, &b, "alpha").await;
 
-        // Insert a dummy connection entry so remove_client can find it.
-        {
-            let (tx, _rx) = mpsc::unbounded_channel();
-            state.write().await.connections.insert(
-                10,
-                ConnectionEntry {
-                    sender: tx,
-                    last_activity: Instant::now(),
-                },
-            );
-        }
-
-        remove_client(&state, 10).await;
+        remove_client(&state, &a).await;
 
         let s = state.read().await;
-        assert!(!s.connections.contains_key(&10));
-        // alpha still has client 11.
-        assert!(!s.rooms.get("alpha").is_some_and(|m| m.contains(&10)));
-        assert!(s.rooms.get("alpha").is_some_and(|m| m.contains(&11)));
+        assert!(!s.connections.contains_key(&a));
+        // alpha still has b.
+        assert!(!s.rooms.get("alpha").is_some_and(|m| m.contains(&a)));
+        assert!(s.rooms.get("alpha").is_some_and(|m| m.contains(&b)));
         // beta pruned.
         assert!(!s.rooms.contains_key("beta"));
     }

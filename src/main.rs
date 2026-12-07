@@ -59,7 +59,8 @@ struct Args {
     #[arg(short, long)]
     verbose: bool,
 
-    /// Disable CORS
+    /// Ignore the application's `cors:` configuration. CORS is closed by
+    /// default: without a `cors:` block the server sends no CORS headers.
     #[arg(long)]
     no_cors: bool,
 
@@ -246,9 +247,9 @@ async fn run_server_command(args: Args) -> Result<(), i32> {
     info!(
         "  CORS: {}",
         if config.cors_enabled {
-            "enabled"
+            "as the application's cors: block declares (none = no CORS headers)"
         } else {
-            "disabled"
+            "disabled (--no-cors)"
         }
     );
     info!("  Body limit: {} MB", args.body_limit);
