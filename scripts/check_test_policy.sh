@@ -58,11 +58,13 @@ TIER2_FILES=(
   storage_write_cap_test.rs
   req_ip_bridge_test.rs
   integer_i64_abi_test.rs
+  library_bridges_test.rs
 )
 
 TIER3_FILES=(
   host_functions_test.rs
   server_smoke_test.rs
+  server_library_test.rs
 )
 
 # ---------------------------------------------------------------------------

@@ -130,6 +130,7 @@ jobs:
           - storage_write_cap_test
           - req_ip_bridge_test
           - integer_i64_abi_test
+          - library_bridges_test
     steps:
       - uses: actions/checkout@v4
 
@@ -471,6 +472,9 @@ jobs:
 
       - name: server_smoke_test (no external compiler)
         run: cargo test --test server_smoke_test -- --nocapture
+
+      - name: server_library_test (no external compiler)
+        run: cargo test --test server_library_test
 
       # host_functions_test and the `*_with_cln` tests need the `cln`
       # compiler. Installing it is part of the job: if it fails, the job
