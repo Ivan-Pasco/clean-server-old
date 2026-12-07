@@ -5,6 +5,21 @@ All notable changes to Clean Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.138] — `_json_get` removed (breaking)
+
+### Removed (ABI-breaking)
+
+- `_json_get` and its `json.get` alias are no longer linked (decision
+  STD-40, compiler 0.33.213): JSON is read with dots and brackets on parsed
+  data, which the compiled module does itself. A module built before
+  compiler 0.33.213 that reads JSON with `json.get` must be rebuilt.
+
+### Changed
+
+- The server's own Clean test programs and `examples/auth-demo` use the
+  Phase 4 forms (handler functions with plain names, `print` only), so the
+  `*_with_cln` and host-function tests compile with compiler 0.33.213.
+
 ## [1.9.135] — compiler-emitted integer bridges on i64 (breaking)
 
 ### Changed (ABI-breaking)

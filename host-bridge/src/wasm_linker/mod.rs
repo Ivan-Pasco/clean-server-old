@@ -25,7 +25,7 @@
 //! - concat, substring, trim, toUpper, toLower, replace, split
 //!
 //! ### JSON and Async (portable, shared by every host)
-//! - JSON: _json_decode_v2, _json_encode_v2, _json_encode_pretty_v2, _json_get
+//! - JSON: _json_decode_v2, _json_encode_v2, _json_encode_pretty_v2
 //! - Async: _async_fire_slot, _async_await_slot, _async_task_failed (host drains with `run_async_tasks`)
 //!
 //! ### Memory Runtime

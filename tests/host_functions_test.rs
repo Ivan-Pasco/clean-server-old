@@ -106,17 +106,18 @@ fn find_clean_server_binary() -> PathBuf {
 
 #[tokio::test]
 async fn test_req_param_extracts_path_params() {
-    // Handler functions must be named __route_handler_N where N is the handler index
+    // Updated: convergence decision 02 2.6 -- a declared name cannot start
+    // with `_`, so handlers use plain names; `_http_route` names the export.
     // Changed: `start:` now precedes `functions:` (SYN007), and `_http_route`
     // takes the handler's export name as a string, as function-registry.toml
     // declares (it was a table index).
     let source = r#"start:
 	integer status = 0
-	status = _http_route("GET", "/test/:id", "__route_handler_0")
+	status = _http_route("GET", "/test/:id", "routeHandler0")
 	integer listenStatus = _http_listen(3000)
 
 functions:
-	string __route_handler_0()
+	string routeHandler0()
 		string id = _req_param("id")
 		return id
 "#;
@@ -157,11 +158,11 @@ async fn test_req_body_reads_post_body() {
     // declares (it was a table index).
     let source = r#"start:
 	integer status = 0
-	status = _http_route("POST", "/echo", "__route_handler_0")
+	status = _http_route("POST", "/echo", "routeHandler0")
 	integer listenStatus = _http_listen(3000)
 
 functions:
-	string __route_handler_0()
+	string routeHandler0()
 		return _req_body()
 "#;
 
@@ -200,11 +201,11 @@ async fn test_req_query_extracts_query_params() {
     // declares (it was a table index).
     let source = r#"start:
 	integer status = 0
-	status = _http_route("GET", "/search", "__route_handler_0")
+	status = _http_route("GET", "/search", "routeHandler0")
 	integer listenStatus = _http_listen(3000)
 
 functions:
-	string __route_handler_0()
+	string routeHandler0()
 		return _req_query("name")
 "#;
 
@@ -242,11 +243,11 @@ async fn test_req_header_reads_headers() {
     // declares (it was a table index).
     let source = r#"start:
 	integer status = 0
-	status = _http_route("GET", "/header", "__route_handler_0")
+	status = _http_route("GET", "/header", "routeHandler0")
 	integer listenStatus = _http_listen(3000)
 
 functions:
-	string __route_handler_0()
+	string routeHandler0()
 		return _req_header("x-custom-header")
 "#;
 
@@ -285,19 +286,19 @@ async fn test_req_method_returns_method() {
     // declares (it was a table index).
     let source = r#"start:
 	integer status = 0
-	status = _http_route("POST", "/method", "__route_handler_0")
-	status = _http_route("PUT", "/method", "__route_handler_1")
-	status = _http_route("DELETE", "/method", "__route_handler_2")
+	status = _http_route("POST", "/method", "routeHandler0")
+	status = _http_route("PUT", "/method", "routeHandler1")
+	status = _http_route("DELETE", "/method", "routeHandler2")
 	integer listenStatus = _http_listen(3000)
 
 functions:
-	string __route_handler_0()
+	string routeHandler0()
 		return _req_method()
 
-	string __route_handler_1()
+	string routeHandler1()
 		return _req_method()
 
-	string __route_handler_2()
+	string routeHandler2()
 		return _req_method()
 "#;
 
@@ -357,15 +358,15 @@ async fn test_req_path_returns_path() {
     // declares (it was a table index).
     let source = r#"start:
 	integer status = 0
-	status = _http_route("GET", "/api/test/path", "__route_handler_0")
-	status = _http_route("GET", "/another/route", "__route_handler_1")
+	status = _http_route("GET", "/api/test/path", "routeHandler0")
+	status = _http_route("GET", "/another/route", "routeHandler1")
 	integer listenStatus = _http_listen(3000)
 
 functions:
-	string __route_handler_0()
+	string routeHandler0()
 		return _req_path()
 
-	string __route_handler_1()
+	string routeHandler1()
 		return _req_path()
 "#;
 
@@ -403,11 +404,11 @@ async fn test_multiple_path_params() {
     // declares (it was a table index).
     let source = r#"start:
 	integer status = 0
-	status = _http_route("GET", "/users/:userId/posts/:postId", "__route_handler_0")
+	status = _http_route("GET", "/users/:userId/posts/:postId", "routeHandler0")
 	integer listenStatus = _http_listen(3000)
 
 functions:
-	string __route_handler_0()
+	string routeHandler0()
 		string userId = _req_param("userId")
 		string postId = _req_param("postId")
 		return userId
@@ -448,11 +449,11 @@ async fn test_req_body_empty() {
     // declares (it was a table index).
     let source = r#"start:
 	integer status = 0
-	status = _http_route("POST", "/check", "__route_handler_0")
+	status = _http_route("POST", "/check", "routeHandler0")
 	integer listenStatus = _http_listen(3000)
 
 functions:
-	string __route_handler_0()
+	string routeHandler0()
 		string body = _req_body()
 		return body
 "#;
@@ -491,11 +492,11 @@ async fn test_req_query_missing_param() {
     // declares (it was a table index).
     let source = r#"start:
 	integer status = 0
-	status = _http_route("GET", "/missing", "__route_handler_0")
+	status = _http_route("GET", "/missing", "routeHandler0")
 	integer listenStatus = _http_listen(3000)
 
 functions:
-	string __route_handler_0()
+	string routeHandler0()
 		return _req_query("nonexistent")
 "#;
 
@@ -534,11 +535,11 @@ async fn test_req_header_case_insensitive() {
     // declares (it was a table index).
     let source = r#"start:
 	integer status = 0
-	status = _http_route("POST", "/content", "__route_handler_0")
+	status = _http_route("POST", "/content", "routeHandler0")
 	integer listenStatus = _http_listen(3000)
 
 functions:
-	string __route_handler_0()
+	string routeHandler0()
 		return _req_header("content-type")
 "#;
 
@@ -926,11 +927,11 @@ async fn test_page_with_request_data() {
     // function-registry.toml declares (it was a table index).
     let source = r#"start:
 	integer status = 0
-	status = _http_route("GET", "/user/:name", "__route_handler_0")
+	status = _http_route("GET", "/user/:name", "routeHandler0")
 	integer listenStatus = _http_listen(3000)
 
 functions:
-	string __route_handler_0()
+	string routeHandler0()
 		string name = _req_param("name")
 		return "<!DOCTYPE html><html><body>" + name + "</body></html>"
 "#;

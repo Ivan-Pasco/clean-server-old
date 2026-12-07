@@ -1,7 +1,7 @@
 //! JSON Host Functions
 //!
-//! `_json_decode_v2`, `_json_encode_v2`, `_json_encode_pretty_v2` and
-//! `_json_get` (HOST_BRIDGE.md § JSON, stdlib-reference.md §8), plus the
+//! `_json_decode_v2`, `_json_encode_v2` and `_json_encode_pretty_v2`
+//! (HOST_BRIDGE.md § JSON, stdlib-reference.md §8), plus the
 //! legacy `_json_encode` / `_json_decode` text bridges kept for plugin WASM
 //! built against frame.server 2.9.5. Values cross the boundary as boxed-Any
 //! trees (foundation/spec/platform/BOXED_ANY_ABI.md).
@@ -9,109 +9,13 @@
 //! These are Layer 2: every host (clean-server, clean-runner) links the same
 //! implementation. All functions are generic over `WasmStateCore`.
 
-use super::helpers::{read_raw_string, read_string_from_caller, write_string_to_caller};
+use super::helpers::{read_raw_string, write_string_to_caller};
 use super::state::WasmStateCore;
 use crate::error::BridgeResult;
 use tracing::{debug, error};
 use wasmtime::{Caller, Linker};
 
-/// At most `max_bytes` of `s` for a log line, cut back to a character
-/// boundary, with `...` when shortened.
-fn log_preview(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_string();
-    }
-    let mut end = max_bytes;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...", &s[..end])
-}
-
-/// Read a boxed Any struct at `ptr`. Layout: `[tag@0:i32][value1@4:i32][value2@8:i32]`.
-/// Tag values match `AnyTypeTag` in the compiler: 0=Null, 1=Integer, 2=Boolean,
-/// 3=Number, 4=String, 5=List, 6=Object.
-fn read_boxed_any<S: WasmStateCore>(
-    caller: &mut Caller<'_, S>,
-    ptr: i32,
-) -> Option<(i32, i32, i32)> {
-    let memory = caller.get_export("memory").and_then(|e| e.into_memory())?;
-    let data = memory.data(&*caller);
-    let p = ptr as usize;
-    if p + 12 > data.len() {
-        error!(
-            "read_boxed_any: ptr {} out of bounds (memory size: {})",
-            ptr,
-            data.len()
-        );
-        return None;
-    }
-    let tag = i32::from_le_bytes(data[p..p + 4].try_into().ok()?);
-    let v1 = i32::from_le_bytes(data[p + 4..p + 8].try_into().ok()?);
-    let v2 = i32::from_le_bytes(data[p + 8..p + 12].try_into().ok()?);
-    Some((tag, v1, v2))
-}
-
-/// Allocate a 12-byte boxed Any of tag=String (4) whose value1 points at the
-/// given length-prefixed string pointer, returning the box pointer.
-///
-/// Uses the WASM module's exported `malloc` so the allocation is coordinated
-/// with the guest heap (same convention as `write_bytes_to_caller`).
-fn write_boxed_any_string<S: WasmStateCore>(caller: &mut Caller<'_, S>, s: &str) -> i32 {
-    // First allocate the length-prefixed string payload.
-    let str_ptr = write_string_to_caller(caller, s);
-    if str_ptr == 0 {
-        return 0;
-    }
-
-    // Allocate the 12-byte box via WASM malloc.
-    let malloc = match caller.get_export("malloc").and_then(|e| e.into_func()) {
-        Some(f) => f,
-        None => {
-            error!("write_boxed_any_string: no malloc export found");
-            return 0;
-        }
-    };
-    let typed_malloc = match malloc.typed::<i32, i32>(&*caller) {
-        Ok(t) => t,
-        Err(e) => {
-            error!("write_boxed_any_string: malloc type mismatch: {}", e);
-            return 0;
-        }
-    };
-    let box_ptr = match typed_malloc.call(&mut *caller, 12) {
-        Ok(p) if p > 0 => p,
-        Ok(p) => {
-            error!("write_boxed_any_string: malloc returned invalid ptr {}", p);
-            return 0;
-        }
-        Err(e) => {
-            error!("write_boxed_any_string: malloc call failed: {}", e);
-            return 0;
-        }
-    };
-
-    let memory = match caller.get_export("memory").and_then(|e| e.into_memory()) {
-        Some(m) => m,
-        None => {
-            error!("write_boxed_any_string: no memory export found");
-            return 0;
-        }
-    };
-
-    // Write [tag=4 (String), value1=str_ptr, value2=0].
-    let mut buf = [0u8; 12];
-    buf[0..4].copy_from_slice(&4i32.to_le_bytes());
-    buf[4..8].copy_from_slice(&str_ptr.to_le_bytes());
-    buf[8..12].copy_from_slice(&0i32.to_le_bytes());
-    if let Err(e) = memory.write(&mut *caller, box_ptr as usize, &buf) {
-        error!("write_boxed_any_string: failed to write box: {}", e);
-        return 0;
-    }
-    box_ptr
-}
-
-/// Register JSON encode/decode/query functions (_json_encode, _json_decode, _json_get)
+/// Register the JSON encode/decode functions (_json_encode, _json_decode and the v2 bridges)
 pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeResult<()> {
     // _json_encode - Serialize value to JSON string
     linker.func_wrap(
@@ -173,159 +77,6 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
         },
     )?;
 
-    // _json_get - Extract value from JSON by dot-separated path.
-    //
-    // Signature (frame.server v2.8.4+ / compiler 0.33.54+):
-    //   _json_get(any: i32, path: i32) -> any (i32)
-    //
-    // The first parameter is a pointer to a boxed Any value
-    // ([tag@0:i32][value1@4:i32][value2@8:i32]). Common shapes:
-    //   - tag=4 (String):  value1 is a length-prefixed string pointer holding
-    //                       the JSON payload (the case from `json.get("{}", k)`
-    //                       and from `_db_query` results boxed as Any-string).
-    //   - tag=0 (Null):    the source was null — return "" boxed as String.
-    //   - tags 1/2/3/5/6:  an already-decoded value (`json.get(json.decode(t),
-    //                       path)`). The tree is walked and the leaf returned
-    //                       as a typed boxed-Any, null-tag on a miss — see
-    //                       `json_get_from_tree`.
-    //   - other tags:      treat value1 as an lp-str pointer as a best-effort
-    //                       fallback so the runtime does not trap on unfamiliar
-    //                       shapes. Parse failures return "" boxed as String.
-    //
-    // The second parameter is a bare length-prefixed string pointer (single
-    // i32) holding the dot-separated path. Returns a boxed Any whose tag is
-    // String (4) and whose value1 points at the extracted value, serialised
-    // as a string (matching the previous ptr-returning behaviour so downstream
-    // string coercion continues to work).
-    linker.func_wrap(
-        "env",
-        "_json_get",
-        |mut caller: Caller<'_, S>, any_ptr: i32, path_ptr: i32| -> i32 {
-            // DIAG-JSON-GET-ENTRY: emitted UNCONDITIONALLY at closure entry
-            // so we can prove the host bridge is even being called. Prompt
-            // eafc9b47 reports zero DIAG-JSON-GET lines in real logs while
-            // db.query envelopes are demonstrably being parsed — pointing
-            // to either (a) the emit at the success path is unreachable
-            // because every real call takes an early-return branch, or
-            // (b) _json_get is never being called and json.get is going
-            // through a different path (compiler stdlib json.decode).
-            // This entry log fires no matter what happens inside.
-            debug!(
-                "DIAG-JSON-GET-ENTRY any_ptr={} path_ptr={}",
-                any_ptr, path_ptr
-            );
-
-            // Wire-format detection. Prompt f2c316ce reports every db.query
-            // result being unreadable via json.get in clean-server 1.9.99+.
-            // Root cause: _db_query returns a BARE length-prefixed string
-            // pointer, but _json_get expects a 12-byte boxed-Any struct
-            // ([tag@0][value1@4][value2@8]). If the compiler emits code
-            // that forwards the bare pointer without boxing, we read the
-            // first 4 bytes of the JSON as `tag` and the next 4 as
-            // `value1` — both garbage, and the fallback path never sees
-            // the actual JSON.
-            //
-            // Fix: try the spec-compliant boxed path first; if the payload
-            // it points at is not parseable JSON, fall back to treating
-            // any_ptr itself as a bare lp-string pointer. This rescues the
-            // drift case while keeping the boxed path unchanged for callers
-            // that box correctly.
-            let (tag, value1, _value2) = match read_boxed_any(&mut caller, any_ptr) {
-                Some(t) => t,
-                None => return write_boxed_any_string(&mut caller, ""),
-            };
-
-            if tag == 0 {
-                debug!("_json_get: source is Null-boxed, returning empty");
-                return write_boxed_any_string(&mut caller, "");
-            }
-
-            // An already-decoded value (array, object or scalar box —
-            // e.g. `json.get(json.decode(text), path)`): walk the tree
-            // and return the leaf as a typed boxed-Any, or a null-tag
-            // box when the path does not resolve (runtime-abi/v1.toml).
-            // Only the compiler's JSON lowering produces these sources,
-            // so no deployed binary depends on another shape.
-            // A source that does not read as a tree falls through to the
-            // string handling below (the bare lp-string fallback).
-            if matches!(tag, 1 | 2 | 3 | 5 | 6) {
-                if let Ok(tree) = read_boxed_any_recursive(&mut caller, any_ptr) {
-                    return json_get_from_tree(&mut caller, &tree, path_ptr);
-                }
-            }
-
-            let boxed_str = read_string_from_caller(&mut caller, value1);
-            let bare_str = read_string_from_caller(&mut caller, any_ptr);
-
-            let json_str = match (boxed_str, bare_str) {
-                (Some(s), _) if serde_json::from_str::<serde_json::Value>(&s).is_ok() => s,
-                (_, Some(s)) if serde_json::from_str::<serde_json::Value>(&s).is_ok() => {
-                    debug!(
-                        "_json_get: any_ptr was a bare lp-string pointer, not a boxed Any \
-                             (tag={} did not resolve to JSON via value1={}). Falling back to \
-                             bare-pointer wire format. See prompt f2c316ce.",
-                        tag, value1
-                    );
-                    s
-                }
-                _ => {
-                    debug!(
-                        "_json_get: could not read source string as either boxed-Any or \
-                             bare lp-string (tag={}, value1={}, any_ptr={})",
-                        tag, value1, any_ptr
-                    );
-                    return write_boxed_any_string(&mut caller, "");
-                }
-            };
-
-            let path = match read_string_from_caller(&mut caller, path_ptr) {
-                Some(s) => s,
-                None => return write_boxed_any_string(&mut caller, ""),
-            };
-
-            let parsed: serde_json::Value = match serde_json::from_str(&json_str) {
-                Ok(v) => v,
-                Err(_) => return write_boxed_any_string(&mut caller, ""),
-            };
-
-            let mut current = &parsed;
-            for part in path.split('.') {
-                // Support both numeric array indices (e.g. "rows.0.slug") and object keys
-                let next = if let Ok(idx) = part.parse::<usize>() {
-                    current.get(idx)
-                } else {
-                    current.get(part)
-                };
-                match next {
-                    Some(v) => current = v,
-                    None => return write_boxed_any_string(&mut caller, ""),
-                }
-            }
-
-            let result = match current {
-                serde_json::Value::String(s) => s.clone(),
-                serde_json::Value::Null => String::new(),
-                other => other.to_string(),
-            };
-
-            // DIAG-JSON-GET: log the tuple (tag, path, source_bytes, result)
-            // so _db_query envelope shape can be reconciled against
-            // _json_get traversal. Debug level: at info it wrote every
-            // value an app reads (user data included) into the server log
-            // on every request. Companion to DIAG-DB-QUERY-SHAPE.
-            debug!(
-                "DIAG-JSON-GET tag={} path={:?} source_bytes={} source={} result={:?}",
-                tag,
-                path,
-                json_str.len(),
-                log_preview(&json_str, 200),
-                result
-            );
-            debug!("_json_get: path='{}' -> '{}'", path, result);
-            write_boxed_any_string(&mut caller, &result)
-        },
-    )?;
-
     // ------------------------------------------------------------------
     // V2 bridges (Delivery-2 / [P3a-reissue-2])
     //
@@ -339,7 +90,7 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
     //   __json_from_cln_list  (lines 4056–4104)
     //   __json_from_cln_pairs (lines 4262–4297)
     //
-    // Legacy _json_encode / _json_decode / _json_get above are unchanged for
+    // Legacy _json_encode / _json_decode above are unchanged for
     // frame.server 2.9.5 backward compatibility (dropped in [P5]).
     // ------------------------------------------------------------------
     linker.func_wrap(
@@ -406,47 +157,12 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
         ("_json_encode_v2", "json.encode"),
         ("_json_encode_pretty_v2", "json.encodePretty"),
         ("_json_decode_v2", "json.decode"),
-        ("_json_get", "json.get"),
     ] {
         linker.alias("env", canonical, "env", dot_alias)?;
     }
 
     Ok(())
 }
-
-/// `_json_get` on a decoded boxed-Any tree: the value at the dot-separated
-/// LP path `path_ptr` as a typed boxed-Any, or a null-tag box when the path
-/// does not resolve.
-fn json_get_from_tree<S: WasmStateCore>(
-    caller: &mut Caller<'_, S>,
-    tree: &serde_json::Value,
-    path_ptr: i32,
-) -> i32 {
-    let path = read_lp_string(caller, path_ptr).unwrap_or_default();
-    let leaf = json_get_by_path(tree, &path).unwrap_or(&serde_json::Value::Null);
-    match write_boxed_any_recursive(caller, leaf) {
-        Ok(p) => p,
-        Err(e) => {
-            error!("_json_get: allocation failure: {}", e);
-            0
-        }
-    }
-}
-
-/// Follow a dot-separated path through a JSON value. A segment selects an
-/// object member by name, or an array element when it is a decimal index.
-fn json_get_by_path<'a>(value: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
-    path.split('.')
-        .try_fold(value, |current, segment| match current {
-            serde_json::Value::Object(map) => map.get(segment),
-            serde_json::Value::Array(items) => segment
-                .parse::<usize>()
-                .ok()
-                .and_then(|index| items.get(index)),
-            _ => None,
-        })
-}
-
 // ============================================================================
 // Boxed-Any ↔ serde_json::Value marshalling for v2 JSON bridges.
 // See foundation/spec/platform/BOXED_ANY_ABI.md §3 for the wire format.
@@ -749,39 +465,4 @@ fn write_boxed_any_recursive<S: WasmStateCore>(
         .write(&mut *caller, box_ptr as usize, &buf)
         .map_err(|e| format!("box write failed: {}", e))?;
     Ok(box_ptr)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{json_get_by_path, log_preview};
-
-    #[test]
-    fn json_get_by_path_walks_objects_and_array_indices() {
-        let parsed = serde_json::json!({
-            "ok": true,
-            "data": {"count": 4, "rows": [{"slug": "post-1"}, {"slug": "post-2"}]}
-        });
-        assert_eq!(
-            json_get_by_path(&parsed, "ok"),
-            Some(&serde_json::json!(true))
-        );
-        assert_eq!(
-            json_get_by_path(&parsed, "data.count"),
-            Some(&serde_json::json!(4))
-        );
-        assert_eq!(
-            json_get_by_path(&parsed, "data.rows.1.slug"),
-            Some(&serde_json::json!("post-2"))
-        );
-        assert!(json_get_by_path(&parsed, "data.rows.5.slug").is_none());
-        assert!(json_get_by_path(&parsed, "data.missing").is_none());
-        assert!(json_get_by_path(&parsed, "ok.deeper").is_none());
-    }
-
-    #[test]
-    fn log_preview_cuts_at_a_character_boundary() {
-        assert_eq!(log_preview("hola", 200), "hola");
-        let text = format!("{}\u{2014}resto", "a".repeat(199));
-        assert_eq!(log_preview(&text, 200), format!("{}...", "a".repeat(199)));
-    }
 }

@@ -254,7 +254,7 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
             };
 
             // DIAG-DB-QUERY-SHAPE: log full raw JSON bytes returned to WASM so
-            // downstream json.get behaviour can be reconciled against the
+            // the module's reads of the result can be reconciled against the
             // envelope actually delivered. Debug level: at info it wrote every
             // query result (user data included) into the server log on every
             // request. Prefixed for greppability.

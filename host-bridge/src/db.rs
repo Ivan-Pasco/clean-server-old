@@ -3520,16 +3520,12 @@ mod tests {
         assert_eq!(result["err"]["code"], "VALIDATION_ERROR");
     }
 
-    // Regression for prompts f2c316ce / 1c2d7544 (2026-07-25):
-    // Reproduces the "empty json.get result" symptom from clean-server 1.9.99
-    // at the Rust boundary. If DbBridge::query returns the expected
-    // {"ok":true,"data":{"rows":[{"greeting":"hello"}]}} envelope AND the
-    // dotted-path traversal used by _json_get resolves "data.rows.0.greeting"
-    // to "hello", then the bug does NOT live in the shape or the traversal —
-    // it lives at the WASM string round-trip. If either half fails, the diff
-    // points straight at the fix site.
+    // Regression for prompts f2c316ce / 1c2d7544 (2026-07-25): DbBridge::query
+    // returns the {"ok":true,"data":{"rows":[{"greeting":"hello"}]}} envelope,
+    // and following data -> rows -> 0 -> greeting (what a module reads as
+    // `result.data.rows[0].greeting`) reaches "hello".
     #[tokio::test]
-    async fn test_db_query_shape_matches_json_get_dotted_path() {
+    async fn test_db_query_envelope_reaches_first_row() {
         let (mut bridge, _guard) = setup_test_db().await;
 
         let params = json!({
@@ -3546,9 +3542,7 @@ mod tests {
             raw
         );
 
-        // Half 2: same dotted-path traversal that src/bridge.rs::_json_get uses
-        // (lines 3260-3277). Any divergence between this and _json_get would
-        // itself be a bug worth catching.
+        // Half 2: follow the envelope down to the first row's field.
         let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
         let mut current = &parsed;
         for part in "data.rows.0.greeting".split('.') {

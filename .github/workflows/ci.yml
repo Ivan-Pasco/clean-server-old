@@ -368,10 +368,8 @@ jobs:
   # T3 · Spec compliance (registry ↔ implementation, full run — was skipped)
   # ---------------------------------------------------------------
   # NOTE: `continue-on-error: true` — this job checks out the registry from
-  # Ivan-Pasco/clean-language-spec@main, which currently lags the local
-  # monorepo registry. Specifically, `_json_get` was updated to the
-  # `["any","i32"] -> any` signature in v2.8.4+ locally but that change has
-  # not been synced upstream to clean-language-spec@main yet.
+  # Ivan-Pasco/clean-language-spec@main, which can lag the local
+  # monorepo registry.
   #
   # Locally (against the up-to-date registry) both spec compliance tests
   # pass — see pre-push hook. Remove continue-on-error when the upstream

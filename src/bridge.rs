@@ -11,7 +11,7 @@
 //! - File I/O (file_read, file_write)
 //! - HTTP client (http_get, http_post)
 //! - Crypto (password hashing)
-//! - JSON (_json_decode_v2, _json_encode_v2, _json_encode_pretty_v2, _json_get)
+//! - JSON (_json_decode_v2, _json_encode_v2, _json_encode_pretty_v2)
 //! - Async tasks (_async_fire_slot, _async_await_slot) and _server_sleep
 //!
 //! ## Server-Specific Functions (defined here)
@@ -7124,65 +7124,8 @@ mod tests {
         assert!(result.is_ok());
     }
 
-    #[test]
-    fn test_json_get_path_logic() {
-        // Tests the path traversal logic used by _json_get, including numeric array indices
-        fn json_get_by_path<'a>(
-            parsed: &'a serde_json::Value,
-            path: &str,
-        ) -> Option<&'a serde_json::Value> {
-            let mut current = parsed;
-            for part in path.split('.') {
-                let next = if let Ok(idx) = part.parse::<usize>() {
-                    current.get(idx)
-                } else {
-                    current.get(part)
-                };
-                current = next?;
-            }
-            Some(current)
-        }
-
-        let parsed = serde_json::json!({
-            "ok": true,
-            "data": {
-                "count": 4,
-                "rows": [
-                    {"slug": "post-1", "read_time": 5},
-                    {"slug": "post-2", "read_time": 8}
-                ]
-            }
-        });
-
-        // Object access
-        assert_eq!(
-            json_get_by_path(&parsed, "ok"),
-            Some(&serde_json::json!(true))
-        );
-        assert_eq!(
-            json_get_by_path(&parsed, "data.count"),
-            Some(&serde_json::json!(4))
-        );
-
-        // Array indexing via numeric path segments
-        let slug0 = json_get_by_path(&parsed, "data.rows.0.slug").unwrap();
-        assert_eq!(slug0, &serde_json::json!("post-1"));
-
-        let slug1 = json_get_by_path(&parsed, "data.rows.1.slug").unwrap();
-        assert_eq!(slug1, &serde_json::json!("post-2"));
-
-        let rt0 = json_get_by_path(&parsed, "data.rows.0.read_time").unwrap();
-        assert_eq!(rt0, &serde_json::json!(5));
-
-        // Out-of-bounds returns None
-        assert!(json_get_by_path(&parsed, "data.rows.5.slug").is_none());
-
-        // Missing key returns None
-        assert!(json_get_by_path(&parsed, "data.missing").is_none());
-    }
-
     // Regression: commit-scan-missing-repo-on-body-parse (fp 79ff683e).
-    // The hypothesis in the report was that serde_json (used by _json_get)
+    // The hypothesis in the report was that serde_json (used by the JSON bridges)
     // mis-decodes UTF-8 multi-byte sequences (em-dash E2 80 94) when they
     // sit next to backticks, causing the top-level `repo` key to become
     // unreachable. This test uses the exact failing payload from the report
@@ -7376,7 +7319,7 @@ mod tests {
     ///
     /// Historical default: every `"string"` param expands to a pointer+length
     /// pair `(i32, i32)`. Only plugin-declared bridges that opt out
-    /// (`expand_strings = false`, e.g. `_json_get`) collapse to a bare `i32`.
+    /// (`expand_strings = false`) collapse to a bare `i32`.
     fn default_expand_strings() -> bool {
         true
     }
@@ -7386,8 +7329,8 @@ mod tests {
     /// `expand_strings` controls how `"string"` is materialized in the WASM
     /// signature. When `true` (the default), a `"string"` param is emitted as
     /// the traditional pointer+length pair `(i32, i32)`. When `false` (used by
-    /// plugin-declared bridges that ship `expand_strings = false` such as
-    /// `_json_get`), the compiler passes a single length-prefixed pointer, so
+    /// plugin-declared bridges that ship `expand_strings = false`), the
+    /// compiler passes a single length-prefixed pointer, so
     /// the WASM param is a bare `i32`.
     fn expand_param_type(t: &str, expand_strings: bool) -> Vec<&str> {
         match t {

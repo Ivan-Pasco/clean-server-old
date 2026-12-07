@@ -158,11 +158,11 @@ fn test_compile_and_instantiate_with_cln() {
     // plugin, and CI has no plugins installed.
     let source = r#"start:
 	integer status = 0
-	status = _http_route("GET", "/test", "__route_handler_0")
+	status = _http_route("GET", "/test", "routeHandler0")
 	integer listenStatus = _http_listen(3000)
 
 functions:
-	string __route_handler_0()
+	string routeHandler0()
 		return _req_body()
 "#;
 
@@ -448,11 +448,9 @@ const FULL_CONTRACT_WAT: &str = r#"
   ;; -----------------------------------------------------------------------
   ;; Layer 3 — JSON helpers (module "env", src/bridge.rs)
   ;; -----------------------------------------------------------------------
-  ;; Note: _json_parse is NOT registered by the server — only _json_get,
-  ;; _json_encode, _json_decode are available.
-  ;; _json_get: (any: i32, path_lp_ptr: i32) -> any (i32)
-  ;; Frame.server v2.8.4+ / compiler 0.33.54+ shape — see function-registry.toml.
-  (import "env" "_json_get"    (func (param i32 i32) (result i32)))
+  ;; Note: _json_parse is NOT registered by the server — only _json_encode
+  ;; and _json_decode are available (_json_get was dropped with compiler
+  ;; 0.33.213, decision STD-40).
   (import "env" "_json_encode" (func (param i32 i32) (result i32)))
   (import "env" "_json_decode" (func (param i32 i32) (result i32)))
 
@@ -620,325 +618,27 @@ fn test_mem_alloc_honors_compiler_size_arg() {
 }
 
 // ---------------------------------------------------------------------------
-// Test: _json_get tolerates a BARE length-prefixed string pointer as any_ptr.
+// Test: the server no longer links `_json_get` or its `json.get` alias.
 //
-// Regression for prompt f2c316ce (db.query response unreadable by json.get in
-// clean-server 1.9.99). Root cause: _db_query returns a bare lp-string ptr
-// ([4B len][bytes]) but _json_get expects a 12-byte boxed Any struct
-// ([tag][value1][value2]). If the compiler forwards the bare pointer without
-// boxing, _json_get was reading the first 4 bytes of the JSON as `tag` and
-// the next 4 as `value1` — both garbage, returning empty for every query.
-//
-// This test writes a JSON envelope directly into WASM memory as a bare
-// lp-string (mimicking what _db_query hands back), calls _json_get(str_ptr,
-// path_ptr), then asserts the extracted result is non-empty and matches the
-// expected value. Without the tolerant-fallback fix, this test fails because
-// _json_get returns "".
+// Compiler 0.33.213 removed `json.get(data, path)` (convergence decision
+// STD-40): JSON is read with dots and brackets on parsed data, which the
+// compiled module does itself, so no module imports `_json_get` any more and
+// the bridge is gone from function-registry.toml and runtime-abi/v1.toml.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn test_json_get_tolerates_bare_lp_string_source() {
-    // WAT module:
-    //  - imports _json_get, malloc
-    //  - exports memory and __heap_ptr
-    //  - build_and_call(): writes a JSON lp-string + path lp-string, calls
-    //    _json_get with the JSON's bare lp-string ptr as any_ptr, then reads
-    //    back the boxed-Any result. Returns the length of the extracted
-    //    string. 0 means empty (bug still present), >0 means the fallback
-    //    worked.
-    //  - result_first_byte(): re-runs the same call and returns the first
-    //    byte of the extracted string so the test can verify contents.
-    let wat = r#"
-(module
-  (import "env" "_json_get" (func $json_get (param i32 i32) (result i32)))
-  (memory (export "memory") 2)
-  (global (export "__heap_ptr") (mut i32) (i32.const 4096))
-
-  ;; Minimal bump malloc. Aligns to 4 bytes. Returns 0 on OOM (never here).
-  (func (export "malloc") (param $size i32) (result i32)
-    (local $ptr i32)
-    (local.set $ptr (global.get 0))
-    (global.set 0
-      (i32.and
-        (i32.add
-          (i32.add (global.get 0) (local.get $size))
-          (i32.const 3))
-        (i32.const -4)))
-    (local.get $ptr)
-  )
-
-  ;; Write a length-prefixed string at the given ptr. Length is `len` bytes.
-  ;; Data is copied byte-by-byte from `src`.
-  (func $write_lp (param $ptr i32) (param $src i32) (param $len i32)
-    (local $i i32)
-    (i32.store (local.get $ptr) (local.get $len))
-    (local.set $i (i32.const 0))
-    (block $done
-      (loop $copy
-        (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
-        (i32.store8
-          (i32.add (i32.add (local.get $ptr) (i32.const 4)) (local.get $i))
-          (i32.load8_u (i32.add (local.get $src) (local.get $i))))
-        (local.set $i (i32.add (local.get $i) (i32.const 1)))
-        (br $copy)))
-  )
-
-  ;; JSON payload literal at address 1024:
-  ;;   {"ok":true,"data":{"rows":[{"greeting":"hello"}],"count":1}}
-  ;; (60 bytes)
-  (data (i32.const 1024)
-    "{\22ok\22:true,\22data\22:{\22rows\22:[{\22greeting\22:\22hello\22}],\22count\22:1}}")
-  ;; Path literal at address 2048: "data.rows.0.greeting" (20 bytes)
-  (data (i32.const 2048) "data.rows.0.greeting")
-
-  ;; Build the lp-string envelope for the JSON at 3072, then the path
-  ;; lp-string at 3200, call _json_get, and return the length of the
-  ;; extracted string from the returned boxed Any.
-  ;;
-  ;; Returns: extracted string length (0 = empty, bug still present)
-  (func (export "call_json_get_with_bare_lp") (result i32)
-    (local $json_lp i32)
-    (local $path_lp i32)
-    (local $box_ptr i32)
-    (local $val1 i32)
-    (call $write_lp (i32.const 3072) (i32.const 1024) (i32.const 60))
-    (local.set $json_lp (i32.const 3072))
-    (call $write_lp (i32.const 3200) (i32.const 2048) (i32.const 20))
-    (local.set $path_lp (i32.const 3200))
-    ;; Call _json_get with the bare lp-string ptr as any_ptr.
-    (local.set $box_ptr
-      (call $json_get (local.get $json_lp) (local.get $path_lp)))
-    ;; Read value1 from the returned box (offset +4).
-    (local.set $val1
-      (i32.load (i32.add (local.get $box_ptr) (i32.const 4))))
-    ;; Read the length prefix of value1's lp-string.
-    (i32.load (local.get $val1))
-  )
-
-  ;; Same call, but return the first byte of the extracted string. For
-  ;; "hello" this is 'h' = 104. Lets the test check content, not just length.
-  (func (export "call_json_get_first_byte") (result i32)
-    (local $json_lp i32)
-    (local $path_lp i32)
-    (local $box_ptr i32)
-    (local $val1 i32)
-    (call $write_lp (i32.const 3072) (i32.const 1024) (i32.const 60))
-    (local.set $json_lp (i32.const 3072))
-    (call $write_lp (i32.const 3200) (i32.const 2048) (i32.const 20))
-    (local.set $path_lp (i32.const 3200))
-    (local.set $box_ptr
-      (call $json_get (local.get $json_lp) (local.get $path_lp)))
-    (local.set $val1
-      (i32.load (i32.add (local.get $box_ptr) (i32.const 4))))
-    ;; First byte of the payload = byte at value1 + 4 (past length prefix).
-    (i32.load8_u (i32.add (local.get $val1) (i32.const 4)))
-  )
-)
-"#;
-
+fn test_linker_no_longer_provides_json_get() {
     let engine = Engine::default();
-    let module = Module::new(&engine, wat).expect("compile WAT");
-    let linker = create_linker(&engine).expect("create linker");
-    let mut store = make_store(&engine);
-    let instance = linker
-        .instantiate(&mut store, &module)
-        .expect("instantiate module");
-
-    let call_len = instance
-        .get_typed_func::<(), i32>(&mut store, "call_json_get_with_bare_lp")
-        .expect("get call_json_get_with_bare_lp export");
-    let extracted_len = call_len.call(&mut store, ()).expect("call bare-lp path");
-
-    assert_eq!(
-        extracted_len, 5,
-        "_json_get did not extract 'hello' (5 bytes) when given a bare lp-string \
-         pointer as any_ptr. Got extracted length = {}. This is the wire-drift bug \
-         reported in prompt f2c316ce: _db_query returns a bare lp-string, and if \
-         the compiler forwards it to _json_get without boxing, _json_get must \
-         fall back to reading any_ptr as a bare lp-string. See src/bridge.rs \
-         _json_get comment.",
-        extracted_len
-    );
-
-    let call_byte = instance
-        .get_typed_func::<(), i32>(&mut store, "call_json_get_first_byte")
-        .expect("get call_json_get_first_byte export");
-    let first_byte = call_byte.call(&mut store, ()).expect("call first-byte");
-
-    assert_eq!(
-        first_byte, b'h' as i32,
-        "_json_get returned {} as first byte, expected 'h' (104). The fallback \
-         resolved to a value but not the expected 'hello'.",
-        first_byte
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Test: _json_get walks an already-decoded boxed-Any tree.
-//
-// The compiler lowers every `json.get(data, path)` to `_json_get`
-// (stdlib-reference §8), including `json.get(json.decode(text), path)`
-// where the source is a JSON-tree object (tag 6, BOXED_ANY_ABI §3.3)
-// rather than a string. For such a source `_json_get` returns the leaf as
-// a typed boxed-Any (tag 1 for an integer, tag 4 for a string, ...) and a
-// null-tag box when the path does not resolve (runtime-abi/v1.toml).
-// A string source keeps its established result — the leaf as text, ""
-// on a miss — which binaries already deployed depend on.
-// ---------------------------------------------------------------------------
-
-const JSON_GET_TREE_WAT: &str = r#"
-(module
-  (import "env" "_json_decode_v2" (func $decode (param i32 i32) (result i32)))
-  (import "env" "_json_get" (func $json_get (param i32 i32) (result i32)))
-  (memory (export "memory") 2)
-  (global $heap (mut i32) (i32.const 8192))
-  (export "__heap_ptr" (global $heap))
-
-  (func $malloc (export "malloc") (param $size i32) (result i32)
-    (local $ptr i32)
-    (local.set $ptr (global.get $heap))
-    (global.set $heap
-      (i32.and (i32.add (i32.add (global.get $heap) (local.get $size)) (i32.const 7))
-               (i32.const -8)))
-    (local.get $ptr))
-
-  ;; {"user":{"age":42,"name":"Ann","nick":null},"tags":["a","b"]} (61 bytes)
-  (data (i32.const 1024)
-    "{\22user\22:{\22age\22:42,\22name\22:\22Ann\22,\22nick\22:null},\22tags\22:[\22a\22,\22b\22]}")
-  ;; LP paths: [len][bytes]
-  (data (i32.const 2048) "\08\00\00\00user.age")
-  (data (i32.const 2080) "\09\00\00\00user.name")
-  (data (i32.const 2112) "\06\00\00\00tags.1")
-  (data (i32.const 2144) "\0c\00\00\00user.missing")
-  (data (i32.const 2176) "\09\00\00\00user.nick")
-  ;; LP string holding the same JSON text, for the string-source case.
-  (data (i32.const 3072) "\3d\00\00\00")
-  (data (i32.const 3076)
-    "{\22user\22:{\22age\22:42,\22name\22:\22Ann\22,\22nick\22:null},\22tags\22:[\22a\22,\22b\22]}")
-
-  ;; _json_get on the decoded tree; returns the result box.
-  (func (export "get_from_tree") (param $path i32) (result i32)
-    (call $json_get (call $decode (i32.const 1024) (i32.const 61)) (local.get $path)))
-
-  ;; _json_get on a String-tagged box holding the JSON text.
-  (func (export "get_from_text") (param $path i32) (result i32)
-    (local $box i32)
-    (local.set $box (call $malloc (i32.const 12)))
-    (i32.store (local.get $box) (i32.const 4))
-    (i32.store offset=4 (local.get $box) (i32.const 3072))
-    (i32.store offset=8 (local.get $box) (i32.const 0))
-    (call $json_get (local.get $box) (local.get $path)))
-)
-"#;
-
-struct JsonGetHarness {
-    store: Store<WasmState>,
-    instance: wasmtime::Instance,
-}
-
-impl JsonGetHarness {
-    fn new() -> Self {
-        let engine = Engine::default();
-        let module = Module::new(&engine, JSON_GET_TREE_WAT).expect("compile WAT");
-        let linker = create_linker(&engine).expect("create linker");
+    let linker = create_linker(&engine).expect("create server linker");
+    for name in ["_json_get", "json.get"] {
+        let wat =
+            format!(r#"(module (import "env" "{name}" (func (param i32 i32) (result i32))))"#);
+        let module = Module::new(&engine, &wat).expect("parse WAT");
         let mut store = make_store(&engine);
-        let instance = linker
-            .instantiate(&mut store, &module)
-            .expect("instantiate module");
-        Self { store, instance }
-    }
-
-    fn call(&mut self, export: &str, path: i32) -> i32 {
-        self.instance
-            .get_typed_func::<i32, i32>(&mut self.store, export)
-            .expect("export")
-            .call(&mut self.store, path)
-            .expect("call _json_get")
-    }
-
-    fn memory(&mut self) -> wasmtime::Memory {
-        self.instance
-            .get_memory(&mut self.store, "memory")
-            .expect("memory")
-    }
-
-    fn i32_at(&mut self, ptr: i32) -> i32 {
-        let memory = self.memory();
-        let mut bytes = [0u8; 4];
-        memory
-            .read(&self.store, ptr as usize, &mut bytes)
-            .expect("read i32");
-        i32::from_le_bytes(bytes)
-    }
-
-    fn i64_at(&mut self, ptr: i32) -> i64 {
-        let memory = self.memory();
-        let mut bytes = [0u8; 8];
-        memory
-            .read(&self.store, ptr as usize, &mut bytes)
-            .expect("read i64");
-        i64::from_le_bytes(bytes)
-    }
-
-    fn lp_string_at(&mut self, ptr: i32) -> String {
-        let len = self.i32_at(ptr) as usize;
-        let memory = self.memory();
-        let mut bytes = vec![0u8; len];
-        memory
-            .read(&self.store, ptr as usize + 4, &mut bytes)
-            .expect("read string");
-        String::from_utf8(bytes).expect("utf-8")
-    }
-}
-
-#[test]
-fn test_json_get_on_decoded_tree_returns_typed_leaf() {
-    let mut h = JsonGetHarness::new();
-
-    let age = h.call("get_from_tree", 2048);
-    assert_eq!(h.i32_at(age), 1, "user.age must be an integer box (tag 1)");
-    assert_eq!(h.i64_at(age + 4), 42);
-
-    let name = h.call("get_from_tree", 2080);
-    assert_eq!(h.i32_at(name), 4, "user.name must be a string box (tag 4)");
-    let name_ptr = h.i32_at(name + 4);
-    assert_eq!(h.lp_string_at(name_ptr), "Ann");
-
-    let tag = h.call("get_from_tree", 2112);
-    assert_eq!(h.i32_at(tag), 4, "tags.1 must be a string box (tag 4)");
-    let tag_ptr = h.i32_at(tag + 4);
-    assert_eq!(h.lp_string_at(tag_ptr), "b");
-}
-
-#[test]
-fn test_json_get_on_decoded_tree_miss_is_null_tag() {
-    let mut h = JsonGetHarness::new();
-    for path in [2144, 2176] {
-        let result = h.call("get_from_tree", path);
-        assert_ne!(result, 0, "_json_get must return a box, not a null pointer");
-        assert_eq!(
-            h.i32_at(result),
-            0,
-            "a missing path or a JSON null must be a null-tag box (tag 0)"
+        assert!(
+            linker.instantiate(&mut store, &module).is_err(),
+            "the server linker still provides `{name}`; it was removed with \
+             compiler 0.33.213 (decision STD-40)"
         );
     }
-}
-
-#[test]
-fn test_json_get_on_text_keeps_text_leaf() {
-    let mut h = JsonGetHarness::new();
-
-    let age = h.call("get_from_text", 2048);
-    assert_eq!(h.i32_at(age), 4, "a string source yields the leaf as text");
-    let age_ptr = h.i32_at(age + 4);
-    assert_eq!(h.lp_string_at(age_ptr), "42");
-
-    let missing = h.call("get_from_text", 2144);
-    assert_eq!(h.i32_at(missing), 4);
-    let missing_ptr = h.i32_at(missing + 4);
-    assert_eq!(
-        h.lp_string_at(missing_ptr),
-        "",
-        "a miss on a string source is \"\""
-    );
 }
