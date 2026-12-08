@@ -627,7 +627,7 @@ fn try_write_bytes_to_caller<S: WasmStateCore>(
 ///
 /// CRITICAL: Prior to this helper, `string_split` returned a JSON-encoded string
 /// instead of a list pointer. The compiler emits `iterate part in parts` code
-/// that reads the size at offset 0 and element pointers at offset 16 + i*4 —
+/// that reads the size at offset 0 and element pointers at `data` (offset 8) —
 /// so feeding it a JSON-LP string caused the iterate to walk JSON bytes and
 /// either over-run (wrong count) or WASM-trap. See HOST_BRIDGE_STRING_SPLIT.
 fn try_write_string_list_to_caller<S: WasmStateCore>(
@@ -692,8 +692,9 @@ fn try_write_string_list_to_caller<S: WasmStateCore>(
     let mut header = [0u8; LIST_HEADER_SIZE];
     header[0..4].copy_from_slice(&(num_parts as u32).to_le_bytes()); // length
     header[4..8].copy_from_slice(&(num_parts as u32).to_le_bytes()); // capacity
-    header[8..12].copy_from_slice(&3u32.to_le_bytes()); // type_id (3 = string)
-    header[12..16].copy_from_slice(&0u32.to_le_bytes()); // padding
+    // data: the address of the elements, right after the header
+    header[8..12].copy_from_slice(&((list_ptr + LIST_HEADER_SIZE) as u32).to_le_bytes());
+    header[12..16].copy_from_slice(&0u32.to_le_bytes()); // behavior flags
 
     if let Err(e) = memory.write(&mut *caller, list_ptr, &header) {
         return Err(anyhow::anyhow!(

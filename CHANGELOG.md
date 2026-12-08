@@ -5,6 +5,22 @@ All notable changes to Clean Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.142] — lists keep their address (compiler-old #145)
+
+Pairs with clean-language-compiler-old 0.33.219, where a growing list or
+pairs moves its items and never its header (MEMORY_MODEL.md "List / Array").
+
+### Changed
+
+- `string.split` builds the list header `[length][capacity][data][flags]`:
+  offset 8 holds the address of the elements (`list + 16`), not a type id.
+  Modules built by older compilers read the elements after the header, so
+  they work unchanged.
+- `list.push_f64` writes at the list's `data` address and counts capacity in
+  4-byte slots (two per f64). A list of a module built before compiler
+  0.33.219 (a type id below 16 in that word) is written right after the header,
+  as before.
+
 ## [1.9.141] — storage and jobs library slice 5.5 (breaking)
 
 Phase 5 slice 5.5 (convergence decisions STO-02..09, JOB-07..09, JOB-F6 of

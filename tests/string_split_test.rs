@@ -11,8 +11,8 @@
 //!
 //!   offset  0..4  : length     (u32 LE)
 //!   offset  4..8  : capacity   (u32 LE)
-//!   offset  8..12 : type_id    (u32 LE)
-//!   offset 12..16 : padding
+//!   offset  8..12 : data       (u32 LE, address of the elements)
+//!   offset 12..16 : flags
 //!   offset 16..   : N pointers to length-prefixed strings
 //!
 //! Previously the bridge returned a JSON-encoded length-prefixed string
@@ -118,9 +118,12 @@ fn split_via_server(text: &[u8], delim: &[u8]) -> Vec<Vec<u8>> {
     let off = list_ptr as usize;
     let length = read_u32_le(buf, off) as usize;
     assert_eq!(read_u32_le(buf, off + 4) as usize, length, "capacity");
-    assert_eq!(read_u32_le(buf, off + 8), 3, "type_id (3 = string)");
+    // Updated: #145 — offset 8 holds the address of the elements, not a
+    // type id (a growing list moves its elements, never its header).
+    let data = read_u32_le(buf, off + 8) as usize;
+    assert_eq!(data, off + 16, "data: the elements follow the header");
     (0..length)
-        .map(|i| read_lp_bytes(buf, read_u32_le(buf, off + 16 + i * 4) as usize))
+        .map(|i| read_lp_bytes(buf, read_u32_le(buf, data + i * 4) as usize))
         .collect()
 }
 
@@ -193,8 +196,8 @@ fn string_split_returns_clean_list_layout() {
 
     let length = read_u32_le(buf, list_off);
     let capacity = read_u32_le(buf, list_off + 4);
-    let type_id = read_u32_le(buf, list_off + 8);
-    let padding = read_u32_le(buf, list_off + 12);
+    let data = read_u32_le(buf, list_off + 8) as usize;
+    let flags = read_u32_le(buf, list_off + 12);
 
     assert_eq!(
         length, 4,
@@ -203,11 +206,14 @@ fn string_split_returns_clean_list_layout() {
         length
     );
     assert_eq!(capacity, 4, "list capacity field at offset 4");
+    // Updated: #145 — offset 8 holds the address of the elements, not a
+    // type id (a growing list moves its elements, never its header).
     assert_eq!(
-        type_id, 3,
-        "list type_id field at offset 8 (3 = string, matches compiler convention)"
+        data,
+        list_off + 16,
+        "list data field at offset 8 points at the elements after the header"
     );
-    assert_eq!(padding, 0, "list padding field at offset 12 must be zero");
+    assert_eq!(flags, 0, "list behavior flags at offset 12 must be zero");
 
     // Element pointers at offset 16, 20, 24, 28 must point to valid LP strings
     // matching the original delimiter-split parts in order.

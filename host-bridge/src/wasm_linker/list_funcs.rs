@@ -8,11 +8,14 @@
 //!
 //! ```text
 //! [0..4]   size     (u32 LE) - current number of elements
-//! [4..8]   capacity (u32 LE) - allocated capacity
-//! [8..12]  type_id  (u32 LE) - list type identifier
-//! [12..16] padding  (u32 LE) - reserved
-//! [16+]    elements           - f64 values at 8 bytes each
+//! [4..8]   capacity (u32 LE) - 4-byte slots at `data` (two per f64)
+//! [8..12]  data     (u32 LE) - address of the elements
+//! [12..16] flags    (u32 LE) - behavior flags
+//! [16+]    elements of a new list (`data` points here until it grows)
 //! ```
+//!
+//! A growing list moves its elements and updates `data`; the header never
+//! moves (MEMORY_MODEL.md "List / Array").
 
 use super::state::WasmStateCore;
 use crate::error::BridgeResult;
@@ -84,8 +87,8 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
                 ptr, length, capacity, value
             );
 
-            // Check there's room (capacity must be > length)
-            if length >= capacity {
+            // Check there's room: capacity counts 4-byte slots, two per f64.
+            if (length + 1) * 2 > capacity {
                 error!(
                     "list.push_f64: list is full (length={}, capacity={})",
                     length, capacity
@@ -93,8 +96,18 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
                 return list_ptr;
             }
 
-            // Calculate element offset
-            let element_offset = ptr + LIST_HEADER_SIZE + length * F64_SIZE;
+            // The elements are at `data` (offset 8): a list keeps its
+            // header where it is and moves its elements when it grows
+            // (MEMORY_MODEL.md "List / Array").
+            // A module built before compiler 0.33.219 keeps a type id (below
+            // 16) in that word and its elements right after the header.
+            let data_word = u32::from_le_bytes(data[ptr + 8..ptr + 12].try_into().unwrap()) as usize;
+            let elements = if data_word < LIST_HEADER_SIZE {
+                ptr + LIST_HEADER_SIZE
+            } else {
+                data_word
+            };
+            let element_offset = elements + length * F64_SIZE;
 
             // Bounds check for the new element
             if element_offset + F64_SIZE > data.len() {
