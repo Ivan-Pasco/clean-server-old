@@ -711,6 +711,39 @@ fn register_server_config_functions(linker: &mut Linker<WasmState>) -> RuntimeRe
         }
     );
 
+    // _http_error_page - `routes: error: <code> to "<page>"` (gap SRV-50):
+    // register the handler that renders the error page of a status. The
+    // server calls it for an error answer it makes itself (no route, a
+    // protected route without the role, an unhandled failure) to a GET or
+    // HEAD request that accepts text/html. Returns 0, or -1 when the status
+    // is not 400-599 or the handler name is empty.
+    register_bridge_fn!(
+        linker,
+        "_http_error_page",
+        |mut caller: Caller<'_, WasmState>, status: i64, name_ptr: i32, name_len: i32| -> i32 {
+            let Some(status) = u16::try_from(status).ok().filter(|s| (400..=599).contains(s))
+            else {
+                error!("_http_error_page: status {} is not 400-599", status);
+                return -1;
+            };
+            let name = match read_raw_string(&mut caller, name_ptr, name_len) {
+                Some(s) if !s.trim().is_empty() => s,
+                _ => {
+                    error!("_http_error_page: handler name is empty");
+                    return -1;
+                }
+            };
+            info!("_http_error_page: {} -> '{}'", status, name);
+            caller
+                .data()
+                .runtime_config
+                .write()
+                .error_pages
+                .insert(status, name);
+            0
+        }
+    );
+
     // _security_configure - `security: csp:` from `start:` (gap SRV-45).
     // Afterwards every response whose Content-Type is text/html carries
     // `Content-Security-Policy: <csp>` unless the handler set that header

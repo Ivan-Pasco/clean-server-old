@@ -8,6 +8,8 @@
 //! - SRV-42: CORS closed by default; a declared `cors:` still works.
 //! - SRV-45: `security: csp:` adds Content-Security-Policy to HTML only.
 //! - SRV-19: download file names (plain and RFC 6266 forms).
+//! - SRV-50: `routes: error:` pages answer the server's own errors to page
+//!   requests (`_http_error_page`).
 //!
 //! Each test starts the real `clean-server` binary on a hand-written module.
 
@@ -42,6 +44,10 @@ const STRINGS: &[(&str, &str)] = &[
     ("dl_plain_h", "dl_plain_h"),
     ("dl_utf8_h", "dl_utf8_h"),
     ("err_h", "err_h"),
+    ("nf_h", "nf_h"),
+    ("oops_h", "oops_h"),
+    ("nf_body", "<!DOCTYPE html><h1>Nothing here</h1>"),
+    ("oops_body", "<!DOCTYPE html><h1>Something broke</h1>"),
     ("ok_body", "ok"),
     ("page_body", "<!doctype html><p>hi</p>"),
     ("raised_msg", "quota exceeded for ünïcode user"),
@@ -102,6 +108,8 @@ struct ModuleOptions {
     cors_and_csp: bool,
     /// Register a `handle:` error handler.
     error_handler: bool,
+    /// Register the error pages of 404 and 500 (`routes: error:`).
+    error_pages: bool,
 }
 
 fn module(opts: &ModuleOptions) -> Vec<u8> {
@@ -129,6 +137,17 @@ fn module(opts: &ModuleOptions) -> Vec<u8> {
     if opts.error_handler {
         writeln!(main, "(drop (call $set_error_handler {}))", raw("err_h")).unwrap();
     }
+    if opts.error_pages {
+        // A status outside 400-599 is refused with -1.
+        writeln!(
+            main,
+            "(if (i32.ne (call $error_page (i64.const 700) {}) (i32.const -1)) (then unreachable))",
+            raw("nf_h")
+        )
+        .unwrap();
+        writeln!(main, "(drop (call $error_page (i64.const 404) {}))", raw("nf_h")).unwrap();
+        writeln!(main, "(drop (call $error_page (i64.const 500) {}))", raw("oops_h")).unwrap();
+    }
     if opts.cors_and_csp {
         writeln!(
             main,
@@ -149,6 +168,7 @@ fn module(opts: &ModuleOptions) -> Vec<u8> {
         r#"(module
   (import "env" "_http_route" (func $route (param i32 i32 i32 i32 i32 i32) (result i32)))
   (import "env" "_http_set_global_error_handler" (func $set_error_handler (param i32 i32) (result i32)))
+  (import "env" "_http_error_page" (func $error_page (param i64 i32 i32) (result i32)))
   (import "env" "_cors_configure" (func $cors (param i32 i32 i32 i32 i32 i32 i64 i32) (result i32)))
   (import "env" "_security_configure" (func $security (param i32 i32) (result i32)))
   (import "env" "_req_header" (func $req_header (param i32 i32) (result i32)))
@@ -186,6 +206,8 @@ fn module(opts: &ModuleOptions) -> Vec<u8> {
   (func (export "dl_utf8_h") (result i32)
     (call $download {utf8_name})
     (i32.const {ok_body}))
+  (func (export "nf_h") (result i32) (i32.const {nf_body}))
+  (func (export "oops_h") (result i32) (i32.const {oops_body}))
   ;; handle: answers with the error message it was given.
   (func (export "err_h") (result i32)
     (call $req_header {x_clean_error}))
@@ -193,6 +215,8 @@ fn module(opts: &ModuleOptions) -> Vec<u8> {
         data = data_segments(),
         ok_body = addr("ok_body"),
         page_body = addr("page_body"),
+        nf_body = addr("nf_body"),
+        oops_body = addr("oops_body"),
         raised_msg = addr("raised_msg"),
         plain_name = raw("plain_name"),
         utf8_name = raw("utf8_name"),
@@ -255,13 +279,26 @@ struct Reply {
 }
 
 async fn get(server: &Server, path: &str, origin: Option<&str>) -> Reply {
+    request(server, reqwest::Method::GET, path, origin, None).await
+}
+
+async fn request(
+    server: &Server,
+    method: reqwest::Method,
+    path: &str,
+    origin: Option<&str>,
+    accept: Option<&str>,
+) -> Reply {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap();
-    let mut req = client.get(format!("http://127.0.0.1:{}{}", server.port, path));
+    let mut req = client.request(method, format!("http://127.0.0.1:{}{}", server.port, path));
     if let Some(origin) = origin {
         req = req.header("Origin", origin);
+    }
+    if let Some(accept) = accept {
+        req = req.header("Accept", accept);
     }
     let resp = req.send().await.expect("request");
     Reply {
@@ -286,6 +323,7 @@ const CURRENT: ModuleOptions = ModuleOptions {
     raised_error_export: true,
     cors_and_csp: false,
     error_handler: true,
+    error_pages: false,
 };
 
 // ---------------------------------------------------------------------------
@@ -443,4 +481,62 @@ async fn download_names_plain_and_rfc_6266() {
         utf8.headers.get("content-disposition").unwrap().as_bytes(),
         b"attachment; filename=\"r_sum_ _final_.pdf\"; filename*=UTF-8''r%C3%A9sum%C3%A9%20%22final%22.pdf"
     );
+}
+
+// ---------------------------------------------------------------------------
+// SRV-50 — routes: error: pages
+// ---------------------------------------------------------------------------
+
+const PAGES: ModuleOptions = ModuleOptions {
+    error_pages: true,
+    error_handler: false,
+    ..CURRENT
+};
+const BROWSER: Option<&str> = Some("text/html,application/xhtml+xml,*/*;q=0.8");
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unmatched_page_request_gets_the_404_page() {
+    let server = start(&PAGES);
+    let reply = request(&server, reqwest::Method::GET, "/missing", None, BROWSER).await;
+    assert_eq!(reply.status, 404);
+    assert_eq!(reply.body, "<!DOCTYPE html><h1>Nothing here</h1>");
+    assert!(
+        reply.headers["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/html"),
+        "{:?}",
+        reply.headers
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failing_handler_gets_the_500_page() {
+    let server = start(&PAGES);
+    for path in ["/trap", "/raise"] {
+        let reply = request(&server, reqwest::Method::GET, path, None, BROWSER).await;
+        assert_eq!(reply.status, 500, "{path}");
+        assert_eq!(reply.body, "<!DOCTYPE html><h1>Something broke</h1>", "{path}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn api_clients_and_other_methods_keep_the_envelope() {
+    let server = start(&PAGES);
+    let api = request(&server, reqwest::Method::GET, "/missing", None, Some("application/json")).await;
+    assert_eq!(api.status, 404);
+    assert!(api.body.contains("NOT_FOUND"), "{}", api.body);
+    let post = request(&server, reqwest::Method::POST, "/missing", None, BROWSER).await;
+    assert_eq!(post.status, 404);
+    assert!(post.body.contains("NOT_FOUND"), "{}", post.body);
+    let trap = get(&server, "/trap", None).await;
+    assert_internal_error_envelope(&trap, "trap without Accept: text/html");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_error_pages_a_page_request_gets_the_envelope() {
+    let server = start(&CURRENT);
+    let reply = request(&server, reqwest::Method::GET, "/missing", None, BROWSER).await;
+    assert_eq!(reply.status, 404);
+    assert!(reply.body.contains("NOT_FOUND"), "{}", reply.body);
 }

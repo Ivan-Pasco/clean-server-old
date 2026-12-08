@@ -1117,6 +1117,16 @@ async fn handle_request_inner(
         Some(result) => result,
         None => {
             debug!("No route found for {} {}", method, path);
+            if let Some(page) = error_page_response(
+                &state,
+                StatusCode::NOT_FOUND,
+                &method,
+                &uri,
+                &headers,
+                peer_addr.clone(),
+            ) {
+                return page;
+            }
             return error_response(StatusCode::NOT_FOUND, "NOT_FOUND", "Resource not found");
         }
     };
@@ -1138,6 +1148,16 @@ async fn handle_request_inner(
         // Check if user is authenticated
         if auth_context.is_none() {
             debug!("Protected route requires authentication");
+            if let Some(page) = error_page_response(
+                &state,
+                StatusCode::UNAUTHORIZED,
+                &method,
+                &uri,
+                &headers,
+                peer_addr.clone(),
+            ) {
+                return page;
+            }
             return Response::builder()
                 .status(StatusCode::UNAUTHORIZED)
                 .header(header::CONTENT_TYPE, "application/json")
@@ -1164,6 +1184,16 @@ async fn handle_request_inner(
                         .map(|c| c.roles.join(","))
                         .unwrap_or_else(|| "none".to_string())
                 );
+                if let Some(page) = error_page_response(
+                    &state,
+                    StatusCode::FORBIDDEN,
+                    &method,
+                    &uri,
+                    &headers,
+                    peer_addr.clone(),
+                ) {
+                    return page;
+                }
                 return Response::builder()
                     .status(StatusCode::FORBIDDEN)
                     .header(header::CONTENT_TYPE, "application/json")
@@ -1392,14 +1422,91 @@ async fn handle_request_inner(
             }
 
             let http_err = HttpError::from(e);
+            let status =
+                StatusCode::from_u16(http_err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            if let Some(page) =
+                error_page_response(&state, status, &method, &uri, &headers, None)
+            {
+                return page;
+            }
             Response::builder()
-                .status(
-                    StatusCode::from_u16(http_err.status)
-                        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-                )
+                .status(status)
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(http_err.to_json().to_string()))
                 .expect("response builder")
+        }
+    }
+}
+
+/// The error page of `status` (`routes: error: <code> to "<page>"`, gap
+/// SRV-50) for an error answer the server makes itself: no route matched, a
+/// protected route without a session or the role, a handler failure. Only a
+/// page request gets it — GET or HEAD with an `Accept` naming `text/html`;
+/// an API client keeps the JSON error envelope. The page's render handler
+/// runs like a GET of the request's path without route parameters, and the
+/// answer carries `status`. `None` when no page is registered for the
+/// status, the request is not a page request, or the page itself fails
+/// (logged; the caller answers with its usual error).
+fn error_page_response(
+    state: &AppState,
+    status: StatusCode,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    peer_addr: Option<String>,
+) -> Option<Response> {
+    if method != Method::GET && method != Method::HEAD {
+        return None;
+    }
+    let accepts_html = headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| v.to_ascii_lowercase().contains("text/html"));
+    if !accepts_html {
+        return None;
+    }
+    let handler = state
+        .wasm
+        .runtime_config()
+        .read()
+        .error_pages
+        .get(&status.as_u16())
+        .cloned()?;
+    let request = RequestContext {
+        method: method.to_string(),
+        path: uri.path().to_string(),
+        headers: headers
+            .iter()
+            .filter_map(|(k, v)| {
+                v.to_str()
+                    .ok()
+                    .map(|v| (k.as_str().to_string(), v.to_string()))
+            })
+            .collect(),
+        body: String::new(),
+        body_bytes: None,
+        params: HashMap::new(),
+        query: url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
+            .into_owned()
+            .collect(),
+        peer_addr,
+    };
+    let auth_context = extract_auth_from_headers(headers, &state.wasm);
+    match state
+        .wasm
+        .call_handler_with_auth(&handler, request, auth_context)
+    {
+        Ok(mut page) => {
+            // A page that redirects (a sign-in page, say) keeps its redirect.
+            if page.redirect.is_none() {
+                page.status = Some(status.as_u16());
+            }
+            Some(handler_response_to_axum_response(page))
+        }
+        Err(e) => {
+            error!("Error page '{}' for {} failed: {}", handler, status, e);
+            None
         }
     }
 }

@@ -5,6 +5,23 @@ All notable changes to Clean Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.146] — error pages (gap SRV-50)
+
+Pairs with frame.server 3.1.0, frame.ui 3.5.0 and
+clean-language-compiler-old 0.33.225 (the `_http_error_page` registry
+entry).
+
+### Added
+
+- `_http_error_page(status, handler)` registers the render handler of the
+  page of `routes: error: <status> to "<page>"` (400-599; -1 otherwise or
+  for an empty name). The server renders it, with that status, for an error
+  answer it makes itself — no route (404), a protected route without a login
+  or the role (401/403), a handler failure after `handle:` (500) — to a GET
+  or HEAD request whose `Accept` names `text/html`. API clients and other
+  methods keep the JSON envelope; a response a handler returns is never
+  replaced; a failing page falls back to the envelope.
+
 ## [1.9.144] — locale library slice 5.6 (breaking)
 
 Convergence decisions LOC-04..LOC-22 of gaps/lib-locale.md. Pairs with
