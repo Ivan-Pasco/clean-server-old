@@ -553,18 +553,16 @@ pub async fn start_server(wasm_path: PathBuf, mut config: ServerConfig) -> Runti
     }
 
     // Collect static dirs registered during initialization
-    let mut static_dirs = wasm
+    let static_dirs = wasm
         .static_dirs()
         .read()
         .expect("store lock poisoned")
         .clone();
 
-    // Auto-mount ./public/ at /public if the directory exists and not already registered
-    if std::path::Path::new("public").is_dir()
-        && !static_dirs.iter().any(|(prefix, _)| prefix == "/public")
-    {
-        info!("Auto-mounting ./public/ at /public — link assets as /public/<filename>");
-        static_dirs.push(("/public".to_string(), "public".to_string()));
+    // ./public/ is the web root (gap UI-03): `public/css/main.css` answers
+    // at `/css/main.css` when no route matches (see `serve_public_file`).
+    if std::path::Path::new(PUBLIC_DIR).is_dir() {
+        info!("Serving ./public/ at the web root — link assets as /<path under public>");
     }
 
     for (prefix, dir) in &static_dirs {
@@ -989,6 +987,52 @@ async fn serve_manifest_artifact(absolute_path: PathBuf, content_type: String) -
     }
 }
 
+/// The application's web root: files under it answer at the same path
+/// (`public/css/main.css` at `/css/main.css`, gap UI-03).
+const PUBLIC_DIR: &str = "public";
+
+/// A GET or HEAD request for a file under `public/`, when no route matched.
+/// `None` when there is no such file (the caller answers 404). Path
+/// traversal, directories and dot-segments are handled by `ServeDir`.
+async fn serve_public_file(method: &Method, uri: &Uri, headers: &HeaderMap) -> Option<Response> {
+    serve_file_under(std::path::Path::new(PUBLIC_DIR), method, uri, headers).await
+}
+
+async fn serve_file_under(
+    root: &std::path::Path,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+) -> Option<Response> {
+    if *method != Method::GET && *method != Method::HEAD {
+        return None;
+    }
+    if !root.is_dir() {
+        return None;
+    }
+    let mut builder = axum::http::Request::builder()
+        .method(method.clone())
+        .uri(uri.clone());
+    for (name, value) in headers {
+        builder = builder.header(name, value);
+    }
+    let request = builder.body(Body::empty()).ok()?;
+    let mut service = ServeDir::new(root);
+    match service.try_call(request).await {
+        Ok(response) if response.status() == StatusCode::OK
+            || response.status() == StatusCode::NOT_MODIFIED
+            || response.status() == StatusCode::PARTIAL_CONTENT =>
+        {
+            Some(response.map(Body::new))
+        }
+        Ok(_) => None,
+        Err(e) => {
+            warn!("Reading public/ for {} failed: {}", uri.path(), e);
+            None
+        }
+    }
+}
+
 /// Handle all incoming requests (HTTP, SSE, and WebSocket).
 ///
 /// Outer wrapper that captures timing and the final response status into the
@@ -1117,6 +1161,9 @@ async fn handle_request_inner(
         Some(result) => result,
         None => {
             debug!("No route found for {} {}", method, path);
+            if let Some(file) = serve_public_file(&method, &uri, &headers).await {
+                return file;
+            }
             if let Some(page) = error_page_response(
                 &state,
                 StatusCode::NOT_FOUND,
@@ -2357,6 +2404,47 @@ mod tests {
         let config = ServerConfig::default().with_port(8080);
         let addr = config.socket_addr();
         assert_eq!(addr.port(), 8080);
+    }
+
+    #[tokio::test]
+    async fn public_dir_is_the_web_root() {
+        // Gap UI-03: public/css/main.css answers at /css/main.css; a missing
+        // file, a traversal and a POST are not served.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("public");
+        std::fs::create_dir_all(root.join("css")).unwrap();
+        std::fs::write(root.join("css/main.css"), b"body{}").unwrap();
+        std::fs::write(tmp.path().join("secret.txt"), b"x").unwrap();
+        let get = |p: &str| p.parse::<Uri>().unwrap();
+        let headers = HeaderMap::new();
+        let found = serve_file_under(&root, &Method::GET, &get("/css/main.css"), &headers)
+            .await
+            .expect("served");
+        assert_eq!(found.status(), StatusCode::OK);
+        assert_eq!(
+            found.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/css"
+        );
+        assert!(
+            serve_file_under(&root, &Method::GET, &get("/css/none.css"), &headers)
+                .await
+                .is_none()
+        );
+        assert!(
+            serve_file_under(&root, &Method::GET, &get("/../secret.txt"), &headers)
+                .await
+                .is_none()
+        );
+        assert!(
+            serve_file_under(&root, &Method::POST, &get("/css/main.css"), &headers)
+                .await
+                .is_none()
+        );
+        assert!(
+            serve_file_under(&root, &Method::GET, &get("/public/css/main.css"), &headers)
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]
