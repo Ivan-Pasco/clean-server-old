@@ -20,10 +20,10 @@ use uuid::Uuid;
 pub struct SessionData {
     /// Session ID
     pub session_id: String,
-    /// User ID: a Clean `integer` (64-bit, decision 2.9)
-    pub user_id: i64,
-    /// User role
-    pub role: String,
+    /// User ID: text (decision AUT-23)
+    pub user_id: String,
+    /// The user's roles (decision AUT-03)
+    pub roles: Vec<String>,
     /// Additional claims (JSON string)
     pub claims: String,
     /// Last accessed timestamp
@@ -32,11 +32,11 @@ pub struct SessionData {
 }
 
 impl SessionData {
-    pub fn new(user_id: i64, role: String, claims: String) -> Self {
+    pub fn new(user_id: String, roles: Vec<String>, claims: String) -> Self {
         Self {
             session_id: Uuid::new_v4().to_string(),
             user_id,
-            role,
+            roles,
             claims,
             last_accessed: Some(Instant::now()),
         }
@@ -136,27 +136,26 @@ impl SessionConfig {
     }
 }
 
-/// The identity a session carries: who the user is and which role they hold.
+/// The identity a session or a bearer token carries: who the user is, the
+/// roles they hold and their claims (decisions AUT-02, AUT-03, AUT-23).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionIdentity {
-    pub user_id: i64,
-    pub role: String,
+    pub user_id: String,
+    pub roles: Vec<String>,
+    pub claims: serde_json::Value,
 }
 
-/// Extract the identity from a raw session blob as stored by frame.auth's
-/// `session_create` helper: `{"userId":7,"claims":{"role":"user"},"expiry":...}`.
+/// Extract the identity from a session blob as stored by frame.auth's
+/// `auth.login`: `{"userId":"7","roles":["editor"],"claims":{...}}`.
 ///
-/// The user id is `userId` (or `user_id`); the role is `claims.role`, falling
-/// back to a top-level `role`. `claims` may be an object or a JSON string.
-/// Returns `None` for blobs without a user id or whose `expiry` has passed.
-/// `expiry` is a Unix timestamp; values above 10^11 are read as milliseconds.
+/// The user id is `userId` (text, or a number written as text); `roles` is a
+/// list of role names and `claims` an object. Returns `None` for blobs without
+/// a user id or whose `expiry` has passed. `expiry` is a Unix timestamp;
+/// values above 10^11 are read as milliseconds.
 pub fn identity_from_session_json(data: &str) -> Option<SessionIdentity> {
     let value: serde_json::Value = serde_json::from_str(data).ok()?;
-    let user_id = value
-        .get("userId")
-        .or_else(|| value.get("user_id"))
-        .and_then(json_to_i64)?;
-    if let Some(expiry) = value.get("expiry").and_then(json_to_i64)
+    let user_id = value.get("userId").and_then(json_to_id)?;
+    if let Some(expiry) = value.get("expiry").and_then(serde_json::Value::as_i64)
         && expiry > 0
     {
         let now = std::time::SystemTime::now()
@@ -171,52 +170,64 @@ pub fn identity_from_session_json(data: &str) -> Option<SessionIdentity> {
             return None;
         }
     }
-    let claims = match value.get("claims") {
-        Some(serde_json::Value::String(s)) => serde_json::from_str(s).ok(),
-        Some(v) => Some(v.clone()),
-        None => None,
-    };
-    let role = claims
-        .as_ref()
-        .and_then(|c| c.get("role"))
-        .or_else(|| value.get("role"))
-        .and_then(|r| r.as_str())
-        .unwrap_or("")
-        .to_string();
-    Some(SessionIdentity { user_id, role })
+    Some(SessionIdentity {
+        user_id,
+        roles: json_to_roles(value.get("roles")),
+        claims: json_to_claims(value.get("claims")),
+    })
 }
 
-/// Extract the identity from a verified JWT payload: the user id is `sub`
-/// (or `userId` / `user_id`), the role is `role`. frame.auth's `jwt.sign`
-/// nests the application claims under a `claims` object next to the
-/// registered `iat` / `exp` / `jti`; those nested claims are read first.
+/// Extract the identity from a verified frame.auth access-token payload:
+/// the user id is `sub`, the roles are `roles` and the application claims
+/// are the `claims` object next to the registered `iat` / `exp` / `jti`.
 pub fn identity_from_jwt_claims(claims_json: &str) -> Option<SessionIdentity> {
     let payload: serde_json::Value = serde_json::from_str(claims_json).ok()?;
-    let value = match payload.get("claims") {
-        Some(serde_json::Value::Object(_)) => payload.get("claims")?.clone(),
-        Some(serde_json::Value::String(s)) => serde_json::from_str(s).ok()?,
-        _ => payload,
-    };
-    let user_id = value
-        .get("sub")
-        .or_else(|| value.get("userId"))
-        .or_else(|| value.get("user_id"))
-        .and_then(json_to_i64)?;
-    let role = value
-        .get("role")
-        .and_then(|r| r.as_str())
-        .unwrap_or("")
-        .to_string();
-    Some(SessionIdentity { user_id, role })
+    let user_id = payload.get("sub").and_then(json_to_id)?;
+    Some(SessionIdentity {
+        user_id,
+        roles: json_to_roles(payload.get("roles")),
+        claims: json_to_claims(payload.get("claims")),
+    })
 }
 
-/// Read an integer that may be encoded as a JSON number or numeric string.
-fn json_to_i64(v: &serde_json::Value) -> Option<i64> {
+/// A user id written as text or as a whole number; empty text is no id.
+fn json_to_id(v: &serde_json::Value) -> Option<String> {
     match v {
-        serde_json::Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
-        serde_json::Value::String(s) => s.trim().parse().ok(),
+        serde_json::Value::String(s) if !s.is_empty() => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
         _ => None,
     }
+}
+
+/// A list of role names; anything else is no roles.
+fn json_to_roles(v: Option<&serde_json::Value>) -> Vec<String> {
+    v.and_then(serde_json::Value::as_array)
+        .map(|roles| {
+            roles
+                .iter()
+                .filter_map(|r| r.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The claims object; anything else is no claims.
+fn json_to_claims(v: Option<&serde_json::Value>) -> serde_json::Value {
+    match v {
+        Some(serde_json::Value::Object(map)) => serde_json::Value::Object(map.clone()),
+        _ => serde_json::Value::Object(serde_json::Map::new()),
+    }
+}
+
+/// What a refresh token's single use found (decision AUT-27).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshUse {
+    /// The token is used for the first time: rotate it.
+    First,
+    /// The token was used before: its whole family is now revoked.
+    Reuse,
+    /// The token's family was revoked earlier (reuse or sign-out).
+    Revoked,
 }
 
 /// In-memory session store
@@ -225,22 +236,25 @@ pub struct SessionStore {
     sessions: HashMap<String, SessionData>,
     /// Raw key-value session storage (for plugin API: _session_store/_session_get)
     raw_data: HashMap<String, (String, Instant)>,
-    /// CSRF tokens indexed by session ID
-    csrf_tokens: HashMap<String, String>,
     /// Consumed JWT ids (jti) with the instant at which they expire from the
     /// revocation list. Used by `_jwt_refresh_and_rotate` to enforce single-use
     /// refresh tokens (spec AUTH-J007, AUTH-J009).
     consumed_jti: HashMap<String, Instant>,
+    /// Revoked refresh-token families (the `fam` claim shared by every token
+    /// rotated from one sign-in), with the instant they leave the list. A
+    /// reused refresh token revokes its family (decision AUT-27), and so does
+    /// `auth.jwt.revoke`.
+    revoked_families: HashMap<String, Instant>,
     /// Active password reset tokens, keyed by the *hex sha256* of the plaintext
     /// token so a store dump does not leak usable tokens. Value is
     /// `(user_id, expires_at)`. Consumed atomically via `consume_reset_token()`
     /// under the SessionStore write lock.
-    password_resets: HashMap<String, (i64, Instant)>,
+    password_resets: HashMap<String, (String, Instant)>,
     /// Configuration
     config: SessionConfig,
-    /// Whether the application protects session-authenticated
-    /// POST/PUT/PATCH/DELETE requests with a CSRF token (frame.auth
-    /// `csrf: enabled`, on by default; AUTH-S006 / AUTH-S007).
+    /// Whether the application protects POST/PUT/PATCH/DELETE requests with
+    /// a CSRF token: on whenever the program uses the auth library
+    /// (decisions AUT-14, AUT-32).
     csrf_enabled: bool,
 }
 
@@ -249,36 +263,31 @@ impl SessionStore {
         Self {
             sessions: HashMap::new(),
             raw_data: HashMap::new(),
-            csrf_tokens: HashMap::new(),
             consumed_jti: HashMap::new(),
+            revoked_families: HashMap::new(),
             password_resets: HashMap::new(),
             config,
             csrf_enabled: false,
         }
     }
 
-    /// Create a new session. With CSRF protection on, the session gets its
-    /// CSRF token at once (AUTH-S006), so its first form already carries one.
-    pub fn create(&mut self, user_id: i64, role: &str, claims: &str) -> SessionData {
-        let session = SessionData::new(user_id, role.to_string(), claims.to_string());
+    /// Create a new session.
+    pub fn create(&mut self, user_id: &str, roles: Vec<String>, claims: &str) -> SessionData {
+        let session = SessionData::new(user_id.to_string(), roles, claims.to_string());
         let session_id = session.session_id.clone();
 
         info!("Creating session {} for user {}", session_id, user_id);
-        if self.csrf_enabled {
-            self.csrf_tokens
-                .insert(session_id.clone(), new_csrf_token());
-        }
         self.sessions.insert(session_id, session.clone());
 
         session
     }
 
-    /// Turn CSRF enforcement for session-authenticated requests on or off.
+    /// Turn CSRF enforcement on or off.
     pub fn set_csrf_enabled(&mut self, enabled: bool) {
         self.csrf_enabled = enabled;
     }
 
-    /// Whether session-authenticated mutating requests need a CSRF token.
+    /// Whether mutating requests need a CSRF token.
     pub fn csrf_enabled(&self) -> bool {
         self.csrf_enabled
     }
@@ -335,7 +344,9 @@ impl SessionStore {
         if let Some(session) = self.get(session_id) {
             return Some(SessionIdentity {
                 user_id: session.user_id,
-                role: session.role,
+                roles: session.roles,
+                claims: serde_json::from_str(&session.claims)
+                    .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new())),
             });
         }
         if !self.raw_data.contains_key(session_id) {
@@ -449,7 +460,7 @@ impl SessionStore {
             session.touch();
             let json = serde_json::json!({
                 "userId": session.user_id,
-                "role": session.role,
+                "roles": session.roles,
                 "sessionId": session.session_id,
                 "claims": session.claims
             })
@@ -464,30 +475,12 @@ impl SessionStore {
     pub fn delete_raw(&mut self, session_id: &str) -> bool {
         let raw_removed = self.raw_data.remove(session_id).is_some();
         let typed_removed = self.sessions.remove(session_id).is_some();
-        // Also clean up CSRF token for this session
-        self.csrf_tokens.remove(session_id);
         raw_removed || typed_removed
     }
 
     /// Check if a session exists (raw or typed)
     pub fn exists_raw(&self, session_id: &str) -> bool {
         self.raw_data.contains_key(session_id) || self.sessions.contains_key(session_id)
-    }
-
-    // =========================================
-    // CSRF TOKEN MANAGEMENT
-    // =========================================
-
-    /// Set CSRF token for a session
-    pub fn set_csrf(&mut self, session_id: &str, token: &str) {
-        debug!("Setting CSRF token for session {}", session_id);
-        self.csrf_tokens
-            .insert(session_id.to_string(), token.to_string());
-    }
-
-    /// Get CSRF token for a session
-    pub fn get_csrf(&self, session_id: &str) -> Option<String> {
-        self.csrf_tokens.get(session_id).cloned()
     }
 
     /// Mark a JWT `jti` as consumed. Returns `false` if the `jti` was already
@@ -517,6 +510,38 @@ impl SessionStore {
         }
     }
 
+    /// Use a refresh token once (decision AUT-27). `fam` is the token's
+    /// family: every token rotated from one sign-in shares it. A family that
+    /// was revoked refuses every token; a token used a second time revokes
+    /// its whole family, so a stolen token that was already used ends every
+    /// session of that sign-in. `ttl` is how long the records stay.
+    pub fn use_refresh_token(&mut self, jti: &str, fam: &str, ttl: Duration) -> RefreshUse {
+        let now = Instant::now();
+        self.revoked_families
+            .retain(|_, expires_at| *expires_at > now);
+        if self.revoked_families.contains_key(fam) {
+            return RefreshUse::Revoked;
+        }
+        if self.mark_jti_consumed(jti, ttl) {
+            return RefreshUse::First;
+        }
+        self.revoked_families.insert(fam.to_string(), now + ttl);
+        RefreshUse::Reuse
+    }
+
+    /// Revoke a refresh-token family for `ttl` (sign-out, `auth.jwt.revoke`).
+    pub fn revoke_family(&mut self, fam: &str, ttl: Duration) {
+        self.revoked_families
+            .insert(fam.to_string(), Instant::now() + ttl);
+    }
+
+    /// Whether a refresh-token family was revoked.
+    pub fn is_family_revoked(&self, fam: &str) -> bool {
+        self.revoked_families
+            .get(fam)
+            .is_some_and(|expires_at| *expires_at > Instant::now())
+    }
+
     /// Store a password reset token. Callers pass the SHA-256 hex digest of
     /// the plaintext token — the plaintext is never held in the store so a
     /// memory dump does not leak usable tokens. `ttl` is measured from now.
@@ -525,7 +550,7 @@ impl SessionStore {
     /// hash was already present (collision on cryptographic random is
     /// effectively impossible; this only happens if the caller supplies a
     /// pre-existing hash).
-    pub fn store_reset_token(&mut self, token_hash: &str, user_id: i64, ttl: Duration) -> bool {
+    pub fn store_reset_token(&mut self, token_hash: &str, user_id: &str, ttl: Duration) -> bool {
         let now = Instant::now();
         // Opportunistic cleanup keeps this map from growing unbounded when
         // users churn reset requests without following through.
@@ -536,7 +561,7 @@ impl SessionStore {
             return false;
         }
         self.password_resets
-            .insert(token_hash.to_string(), (user_id, now + ttl));
+            .insert(token_hash.to_string(), (user_id.to_string(), now + ttl));
         true
     }
 
@@ -547,7 +572,7 @@ impl SessionStore {
     /// Atomicity comes from the fact that both the check and the remove
     /// happen while the caller holds the `SessionStore` write lock — a second
     /// caller attempting the same hash will observe the row already gone.
-    pub fn consume_reset_token(&mut self, token_hash: &str) -> Option<i64> {
+    pub fn consume_reset_token(&mut self, token_hash: &str) -> Option<String> {
         let now = Instant::now();
         match self.password_resets.remove(token_hash) {
             Some((user_id, expires_at)) if expires_at > now => Some(user_id),
@@ -566,6 +591,8 @@ impl SessionStore {
         self.raw_data
             .retain(|_, (_, last_accessed)| last_accessed.elapsed() <= timeout);
         self.consumed_jti.retain(|_, expires_at| *expires_at > now);
+        self.revoked_families
+            .retain(|_, expires_at| *expires_at > now);
         self.password_resets
             .retain(|_, (_, expires_at)| *expires_at > now);
 
@@ -641,9 +668,14 @@ mod tests {
         let config = SessionConfig::default();
         let mut store = SessionStore::new(config);
 
-        let session = store.create(1, "user", r#"{"email":"test@example.com"}"#);
-        assert_eq!(session.user_id, 1);
-        assert_eq!(session.role, "user");
+        // Updated: convergence decision 04-libraries AUT-03/AUT-23 (text user id, list of roles)
+        let session = store.create(
+            "1",
+            vec!["user".to_string()],
+            r#"{"email":"test@example.com"}"#,
+        );
+        assert_eq!(session.user_id, "1");
+        assert_eq!(session.roles, vec!["user".to_string()]);
         assert!(!session.session_id.is_empty());
     }
 
@@ -652,12 +684,12 @@ mod tests {
         let config = SessionConfig::default();
         let mut store = SessionStore::new(config);
 
-        let session = store.create(1, "admin", "{}");
+        let session = store.create("1", vec!["admin".to_string()], "{}");
         let session_id = session.session_id.clone();
 
         let retrieved = store.get(&session_id);
         assert!(retrieved.is_some());
-        assert_eq!(retrieved.unwrap().user_id, 1);
+        assert_eq!(retrieved.unwrap().user_id, "1");
     }
 
     #[test]
@@ -665,7 +697,7 @@ mod tests {
         let config = SessionConfig::default();
         let mut store = SessionStore::new(config);
 
-        let session = store.create(1, "user", "{}");
+        let session = store.create("1", vec!["user".to_string()], "{}");
         let session_id = session.session_id.clone();
 
         assert!(store.delete(&session_id));
@@ -680,7 +712,7 @@ mod tests {
         };
         let mut store = SessionStore::new(config);
 
-        let session = store.create(1, "user", "{}");
+        let session = store.create("1", vec!["user".to_string()], "{}");
         let session_id = session.session_id.clone();
 
         // Session should be expired immediately
@@ -710,6 +742,41 @@ mod tests {
     }
 
     #[test]
+    fn test_reused_refresh_token_revokes_its_family() {
+        // Decision AUT-27: a refresh token used twice ends every token of its
+        // sign-in, including the one the first use rotated to.
+        let mut store = SessionStore::new(SessionConfig::default());
+        let ttl = Duration::from_secs(60);
+        assert_eq!(
+            store.use_refresh_token("j1", "fam-a", ttl),
+            RefreshUse::First
+        );
+        assert_eq!(
+            store.use_refresh_token("j2", "fam-a", ttl),
+            RefreshUse::First
+        );
+        assert_eq!(
+            store.use_refresh_token("j1", "fam-a", ttl),
+            RefreshUse::Reuse
+        );
+        assert!(store.is_family_revoked("fam-a"));
+        assert_eq!(
+            store.use_refresh_token("j3", "fam-a", ttl),
+            RefreshUse::Revoked
+        );
+        // Another sign-in is not touched.
+        assert_eq!(
+            store.use_refresh_token("k1", "fam-b", ttl),
+            RefreshUse::First
+        );
+        store.revoke_family("fam-b", ttl);
+        assert_eq!(
+            store.use_refresh_token("k2", "fam-b", ttl),
+            RefreshUse::Revoked
+        );
+    }
+
+    #[test]
     fn test_jti_expires_after_ttl() {
         let mut store = SessionStore::new(SessionConfig::default());
         // Zero-duration entry is considered expired on the next `Instant::now()`.
@@ -726,10 +793,11 @@ mod tests {
         // Not-a-real-hash, but store treats it as an opaque key.
         let hash = "0123456789abcdef".repeat(4);
 
-        assert!(store.store_reset_token(&hash, 42, ttl));
+        // Updated: convergence decision 04-libraries AUT-03/AUT-23 (text user id, list of roles)
+        assert!(store.store_reset_token(&hash, "42", ttl));
         // First consume returns the user id; second consume must return None
         // — this is the atomic single-use guarantee frame.auth relies on.
-        assert_eq!(store.consume_reset_token(&hash), Some(42));
+        assert_eq!(store.consume_reset_token(&hash), Some("42".to_string()));
         assert_eq!(store.consume_reset_token(&hash), None);
     }
 
@@ -738,7 +806,7 @@ mod tests {
         let mut store = SessionStore::new(SessionConfig::default());
         let hash = "abababab".repeat(8);
         // TTL of 0 -> row is expired the moment the next Instant::now() fires.
-        assert!(store.store_reset_token(&hash, 7, Duration::from_millis(0)));
+        assert!(store.store_reset_token(&hash, "7", Duration::from_millis(0)));
         std::thread::sleep(Duration::from_millis(5));
         assert_eq!(store.consume_reset_token(&hash), None);
     }
@@ -779,19 +847,30 @@ mod tests {
         assert_eq!(store.session_id_from_cookie_header("session=abc"), None);
     }
 
+    fn ident(user_id: &str, roles: &[&str], claims: serde_json::Value) -> SessionIdentity {
+        SessionIdentity {
+            user_id: user_id.to_string(),
+            roles: roles.iter().map(|r| r.to_string()).collect(),
+            claims,
+        }
+    }
+
+    // Updated: convergence decision 04-libraries AUT-02/AUT-03/AUT-23 — a
+    // session carries a text user id, a list of roles and a claims object.
     #[test]
     fn test_identity_from_raw_session_blob() {
         let mut store = SessionStore::new(SessionConfig::default());
         store.store_raw(
             "sid-1",
-            r#"{"userId":7,"claims":{"role":"user"},"expiry":0}"#,
+            r#"{"userId":"7","roles":["user","editor"],"claims":{"email":"a@b.c"},"expiry":0}"#,
         );
         assert_eq!(
             store.identity("sid-1"),
-            Some(SessionIdentity {
-                user_id: 7,
-                role: "user".to_string()
-            })
+            Some(ident(
+                "7",
+                &["user", "editor"],
+                serde_json::json!({"email":"a@b.c"})
+            ))
         );
         assert_eq!(store.identity("missing"), None);
     }
@@ -799,13 +878,10 @@ mod tests {
     #[test]
     fn test_identity_from_typed_session() {
         let mut store = SessionStore::new(SessionConfig::default());
-        let session = store.create(3, "admin", "{}");
+        let session = store.create("3", vec!["admin".to_string()], "{}");
         assert_eq!(
             store.identity(&session.session_id),
-            Some(SessionIdentity {
-                user_id: 3,
-                role: "admin".to_string()
-            })
+            Some(ident("3", &["admin"], serde_json::json!({})))
         );
     }
 
@@ -813,7 +889,7 @@ mod tests {
     fn test_identity_rejects_expired_or_anonymous_blob() {
         // expiry in seconds, in the past
         assert_eq!(
-            identity_from_session_json(r#"{"userId":1,"claims":{},"expiry":1000}"#),
+            identity_from_session_json(r#"{"userId":"1","roles":[],"expiry":1000}"#),
             None
         );
         // expiry in milliseconds, in the future
@@ -822,51 +898,34 @@ mod tests {
             .unwrap()
             .as_millis()
             + 60_000) as i64;
-        let blob = format!(r#"{{"userId":1,"claims":"{{\"role\":\"x\"}}","expiry":{future_ms}}}"#);
+        let blob = format!(r#"{{"userId":"1","roles":["x"],"expiry":{future_ms}}}"#);
         assert_eq!(
             identity_from_session_json(&blob),
-            Some(SessionIdentity {
-                user_id: 1,
-                role: "x".to_string()
-            })
+            Some(ident("1", &["x"], serde_json::json!({})))
         );
         assert_eq!(identity_from_session_json(r#"{"claims":{}}"#), None);
+        assert_eq!(identity_from_session_json(r#"{"userId":""}"#), None);
     }
 
     #[test]
     fn test_identity_from_jwt_claims() {
         assert_eq!(
-            identity_from_jwt_claims(r#"{"sub":7,"role":"user","exp":1}"#),
-            Some(SessionIdentity {
-                user_id: 7,
-                role: "user".to_string()
-            })
+            identity_from_jwt_claims(
+                r#"{"iat":1,"exp":2,"jti":"x","typ":"access","sub":"u-7","roles":["user"],"claims":{"tenantId":"t1"}}"#
+            ),
+            Some(ident(
+                "u-7",
+                &["user"],
+                serde_json::json!({"tenantId":"t1"})
+            ))
         );
-        assert_eq!(
-            identity_from_jwt_claims(r#"{"sub":"42"}"#).map(|i| i.user_id),
-            Some(42)
-        );
-        assert_eq!(identity_from_jwt_claims(r#"{"role":"user"}"#), None);
-        // A user id past 2^31 is kept whole (decision 2.9), from a JWT and
-        // from a session blob.
+        // A user id may be any text (a UUID, an external provider id) or a
+        // number, kept whole.
         assert_eq!(
             identity_from_jwt_claims(r#"{"sub":8589934599}"#).map(|i| i.user_id),
-            Some(8_589_934_599)
+            Some("8589934599".to_string())
         );
-        assert_eq!(
-            identity_from_session_json(r#"{"userId":"8589934599"}"#).map(|i| i.user_id),
-            Some(8_589_934_599)
-        );
-        // frame.auth jwt.sign payload: application claims nested under `claims`.
-        assert_eq!(
-            identity_from_jwt_claims(
-                r#"{"iat":1,"exp":2,"jti":"x","claims":{"sub":7,"role":"user"}}"#
-            ),
-            Some(SessionIdentity {
-                user_id: 7,
-                role: "user".to_string()
-            })
-        );
+        assert_eq!(identity_from_jwt_claims(r#"{"roles":["user"]}"#), None);
     }
 
     #[test]
@@ -912,20 +971,6 @@ mod tests {
 
         let host_only = SessionConfig::from_set_cookie("app.sid=x; Path=/").expect("config");
         assert_eq!(host_only.domain, None);
-    }
-
-    #[test]
-    fn test_typed_session_gets_a_csrf_token_when_protection_is_on() {
-        let mut store = SessionStore::new(SessionConfig::default());
-        let plain = store.create(1, "user", "{}");
-        assert_eq!(store.get_csrf(&plain.session_id), None);
-
-        store.set_csrf_enabled(true);
-        let protected = store.create(2, "user", "{}");
-        let token = store.get_csrf(&protected.session_id).expect("csrf token");
-        assert_eq!(token.len(), 64);
-        let other = store.create(3, "user", "{}");
-        assert_ne!(store.get_csrf(&other.session_id), Some(token));
     }
 
     #[test]

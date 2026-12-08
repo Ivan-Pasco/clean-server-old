@@ -340,9 +340,34 @@ pub struct RequestContext {
 /// Authentication context
 #[derive(Debug, Clone)]
 pub struct AuthContext {
-    pub user_id: i64,
-    pub role: String,
+    /// The user id, as text (decision AUT-23).
+    pub user_id: String,
+    /// The roles the user holds (decision AUT-03).
+    pub roles: Vec<String>,
+    /// The application claims (an object).
+    pub claims: serde_json::Value,
+    /// The session the request's cookie named; `None` for a bearer token.
     pub session_id: Option<String>,
+}
+
+impl AuthContext {
+    /// Whether the user holds `role` (exact name; roles do not inherit).
+    pub fn has_role(&self, role: &str) -> bool {
+        self.roles.iter().any(|r| r == role)
+    }
+
+    /// The identity as the JSON `auth.user(req)` reads:
+    /// `{"userId","roles","claims","method"}` — method `"session"` for a
+    /// session cookie, `"token"` for a bearer token.
+    pub fn identity_json(&self) -> String {
+        serde_json::json!({
+            "userId": self.user_id,
+            "roles": self.roles,
+            "claims": self.claims,
+            "method": if self.session_id.is_some() { "session" } else { "token" },
+        })
+        .to_string()
+    }
 }
 
 /// Response captured from a `_test_http_request` in-process dispatch
@@ -725,10 +750,17 @@ impl WasmState {
     }
 
     /// Set auth context from session
-    pub fn set_auth_from_session(&mut self, user_id: i64, role: String, session_id: String) {
+    pub fn set_auth_from_session(
+        &mut self,
+        user_id: String,
+        roles: Vec<String>,
+        claims: serde_json::Value,
+        session_id: String,
+    ) {
         self.auth_context = Some(AuthContext {
             user_id,
-            role,
+            roles,
+            claims,
             session_id: Some(session_id),
         });
     }
@@ -1638,14 +1670,15 @@ impl WasmInstance {
     }
 
     /// Adopt the application's `auth: session:` settings (cookie name,
-    /// path, domain, SameSite, Secure, HttpOnly, timeout) and its `auth:
-    /// csrf:` setting for the host session store.
+    /// domain, SameSite, Secure, timeout) and turn the CSRF check on for a
+    /// program that uses the auth library.
     ///
     /// frame.auth bakes the cookie settings into its generated
     /// `__auth_build_cookie_header(sessionId)` helper, so the host calls it
     /// once after startup and parses the `Set-Cookie` value it returns; its
-    /// `__auth_csrf_enabled()` helper answers whether session-authenticated
-    /// mutating requests need a CSRF token. Modules without frame.auth keep
+    /// `__auth_csrf_enabled()` helper answers true, so every POST / PUT /
+    /// PATCH / DELETE request needs the client's CSRF token (decisions
+    /// AUT-14, AUT-32). Modules without frame.auth keep
     /// `SessionConfig::default()` and no CSRF enforcement.
     pub fn configure_session_from_module(&self) {
         match self.call_bool_export("__auth_csrf_enabled") {

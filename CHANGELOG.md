@@ -5,6 +5,42 @@ All notable changes to Clean Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.140] — auth library slice 5.2 (breaking)
+
+Phase 5 slice 5.2 (convergence decisions 04-libraries Group 1, gaps AUT-* of
+gaps/lib-auth.md). Pairs with frame.auth 3.0.0, frame.server 2.11.0 and
+compiler 0.33.217.
+
+### Changed (behavior)
+
+- Identities carry a text user id and a list of roles (AUT-03, AUT-23):
+  sessions store `{"userId":"..","roles":[..],"claims":{..}}`, bearer tokens
+  `sub` / `roles` / `claims`. Guards (`_auth_require_role`) check the list;
+  roles do not inherit (the protected-route path no longer lets `admin` in by
+  name). `_auth_get_session` adds `roles`; `_auth_user_id` reads a numeric id.
+- A whole session stored during a request (`auth.login`) becomes the
+  request's identity, so guards and `auth.user(req)` see the new user.
+- CSRF (AUT-14, AUT-32): one token per client in the `cl_csrf` cookie, the
+  same for signed-in and anonymous requests; the session-held token is gone.
+  A request with a session cookie but no CSRF cookie is refused.
+  `_session_set_csrf(token)` replaces the client's cookie token.
+- Refresh tokens (AUT-27): `_jwt_refresh_and_rotate` keeps the token's
+  family (`fam`) on the rotated token and sets `nbf`; reusing a consumed
+  token revokes the whole family, and tokens of a revoked family are refused.
+- `_auth_create_reset_token(user_id: string, ttl)` and
+  `_auth_consume_reset_token` → user id text (`""` on failure) (AUT-23).
+- JWT verification (host-bridge): `nbf` is checked; an `aud` claim no longer
+  fails verification (the application checks it against its own audience,
+  AUT-11).
+
+### Added
+
+- `_auth_identity()` — the request's identity as JSON (auth.user(req)).
+- `_jwt_revoke(token, secret, alg)` — revoke a refresh family
+  (auth.jwt.revoke(req)).
+- `_http_route_csrf_exempt(method, path)` — routes declared
+  `csrf("exempt")` skip the CSRF check.
+
 ## [1.9.139] — server library slice 5.1 (breaking)
 
 ### Fixed

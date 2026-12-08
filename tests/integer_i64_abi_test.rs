@@ -160,9 +160,12 @@ fn req_param_int_and_auth_user_id_round_trip_past_2_pow_31() {
 
     let mut state = WasmState::new(Arc::new(Router::new()));
     state.request_context = Some(request_with_param("id", &BIG.to_string()));
+    // Updated: convergence decision 04-libraries AUT-23 — the user id is
+    // text in the auth context; _auth_user_id still reads a numeric id whole.
     state.auth_context = Some(AuthContext {
-        user_id: BIG,
-        role: "user".to_string(),
+        user_id: BIG.to_string(),
+        roles: vec!["user".to_string()],
+        claims: serde_json::json!({}),
         session_id: None,
     });
     let (mut store, instance) = store_with(state, &wat);

@@ -119,6 +119,9 @@ pub struct Router {
     routes: RwLock<HashMap<RouteKey, RouteHandler>>,
     /// Static path matcher for fast lookups
     path_matcher: RwLock<matchit::Router<RouteKey>>,
+    /// Routes declared `csrf("exempt")` (decision AUT-14): their unsafe
+    /// requests skip the CSRF check.
+    csrf_exempt: RwLock<std::collections::HashSet<RouteKey>>,
 }
 
 impl Router {
@@ -127,7 +130,24 @@ impl Router {
         Self {
             routes: RwLock::new(HashMap::new()),
             path_matcher: RwLock::new(matchit::Router::new()),
+            csrf_exempt: RwLock::new(std::collections::HashSet::new()),
         }
+    }
+
+    /// Exempt the route `method path` (its path pattern as registered) from
+    /// the CSRF check — a webhook or a bearer-only API route declared
+    /// `csrf("exempt")` (decision AUT-14).
+    pub fn set_csrf_exempt(&self, method: HttpMethod, path: String) {
+        self.csrf_exempt.write().insert(RouteKey { method, path });
+    }
+
+    /// Whether the route `method path` (path pattern) is exempt from the
+    /// CSRF check.
+    pub fn is_csrf_exempt(&self, method: HttpMethod, path: &str) -> bool {
+        self.csrf_exempt.read().contains(&RouteKey {
+            method,
+            path: path.to_string(),
+        })
     }
 
     /// Register a route handler
@@ -636,5 +656,26 @@ mod tests {
             Some(&"1".to_string()),
             "Param 'id' should be '1'"
         );
+    }
+
+    /// Decision AUT-14: a route declared csrf("exempt") is exempt by its
+    /// method and path pattern; other routes and methods are not.
+    #[test]
+    fn test_csrf_exempt_routes() {
+        let router = Router::new();
+        router
+            .register(
+                HttpMethod::POST,
+                "/hooks/:id".to_string(),
+                "h0".to_string(),
+                false,
+                None,
+                false,
+            )
+            .unwrap();
+        router.set_csrf_exempt(HttpMethod::POST, "/hooks/:id".to_string());
+        assert!(router.is_csrf_exempt(HttpMethod::POST, "/hooks/:id"));
+        assert!(!router.is_csrf_exempt(HttpMethod::PUT, "/hooks/:id"));
+        assert!(!router.is_csrf_exempt(HttpMethod::POST, "/other"));
     }
 }

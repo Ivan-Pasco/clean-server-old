@@ -534,6 +534,13 @@ impl CryptoBridge {
             let mut validation = Validation::new(algorithm);
             // Allow leeway for clock skew (default is 60 seconds)
             validation.leeway = 60;
+            // A token issued for later (`nbf`) is not valid yet.
+            validation.validate_nbf = true;
+            // The audience (`aud`) is checked by the application against
+            // its own configured audience (frame.auth `jwt: audience`,
+            // decision AUT-11); the host has none to compare with, so a
+            // token that names one is not refused here.
+            validation.validate_aud = false;
 
             match decode::<Claims>(
                 &request.token,
@@ -1321,6 +1328,49 @@ mod tests {
 
         assert_eq!(result["ok"], false);
         assert_eq!(result["err"]["code"], "AUTH_ERROR");
+    }
+
+    /// Decision AUT-11: a token that names an audience verifies on the host
+    /// (the application compares `aud` with its own setting); a token whose
+    /// `nbf` is in the future does not.
+    #[tokio::test]
+    async fn test_jwt_audience_left_to_the_app_and_nbf_checked() {
+        let mut bridge = CryptoBridge::new();
+        let secret = "test-secret";
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let sign = |payload: Value| json!({ "payload": payload, "secret": secret, "algorithm": "HS256" });
+        let with_aud = bridge
+            .call("sign", sign(json!({ "sub": "u", "aud": "api", "exp": now + 600 })))
+            .await
+            .unwrap();
+        let verified = bridge
+            .call(
+                "verify_jwt",
+                json!({ "token": with_aud["data"].as_str().unwrap(), "secret": secret }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(verified["ok"], true, "{verified}");
+        assert_eq!(verified["data"]["aud"], "api");
+
+        let later = bridge
+            .call(
+                "sign",
+                sign(json!({ "sub": "u", "nbf": now + 3600, "exp": now + 7200 })),
+            )
+            .await
+            .unwrap();
+        let refused = bridge
+            .call(
+                "verify_jwt",
+                json!({ "token": later["data"].as_str().unwrap(), "secret": secret }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(refused["ok"], false);
     }
 
     #[tokio::test]

@@ -128,17 +128,14 @@ fn check_bridge_permission(caller: &Caller<'_, WasmState>, func_name: &str) -> b
 const HOST_FAILURE: i32 = 0;
 
 /// The CSRF token of the client making the current request (see
-/// `_session_get_csrf`). Mints a cookie token, and queues its `Set-Cookie`,
-/// at most once per request.
+/// `_session_get_csrf`, decision AUT-32): one token per client, kept in its
+/// `cl_csrf` cookie. A token set earlier in this request (minted or rotated)
+/// wins over the request's cookie; a client without one gets a new token,
+/// and its `Set-Cookie` is queued on this response (F-6: the page can embed
+/// the token the browser will hold).
 fn client_csrf_token(state: &mut WasmState) -> String {
-    if let Some(session_id) = current_session_id(state) {
-        let store = state
-            .session_store
-            .read()
-            .expect("session store lock poisoned");
-        if let Some(token) = store.get_csrf(&session_id).filter(|t| !t.is_empty()) {
-            return token;
-        }
+    if let Some(token) = pending_csrf_token(state) {
+        return token;
     }
     let from_cookie = state.request_context.as_ref().and_then(|ctx| {
         ctx.headers
@@ -149,29 +146,72 @@ fn client_csrf_token(state: &mut WasmState) -> String {
     if let Some(token) = from_cookie {
         return token;
     }
-    let prefix = format!("{}=", crate::session::CSRF_COOKIE_NAME);
-    let minted = state.pending_headers.iter().find_map(|(name, value)| {
-        if !name.eq_ignore_ascii_case("set-cookie") {
-            return None;
-        }
-        value
-            .strip_prefix(&prefix)
-            .and_then(|rest| rest.split(';').next())
-            .map(str::to_string)
-    });
-    if let Some(token) = minted {
-        return token;
-    }
     let token = crate::session::new_csrf_token();
+    set_client_csrf_token(state, &token);
+    token
+}
+
+/// The CSRF token a `Set-Cookie` queued on this response carries.
+fn pending_csrf_token(state: &WasmState) -> Option<String> {
+    let prefix = format!("{}=", crate::session::CSRF_COOKIE_NAME);
+    state
+        .pending_headers
+        .iter()
+        .rev()
+        .find_map(|(name, value)| {
+            if !name.eq_ignore_ascii_case("set-cookie") {
+                return None;
+            }
+            value
+                .strip_prefix(&prefix)
+                .and_then(|rest| rest.split(';').next())
+                .map(str::to_string)
+        })
+}
+
+/// Give the client a new CSRF token: the `Set-Cookie` for it replaces any
+/// CSRF cookie already queued on this response.
+fn set_client_csrf_token(state: &mut WasmState, token: &str) {
+    let prefix = format!("{}=", crate::session::CSRF_COOKIE_NAME);
+    state.pending_headers.retain(|(name, value)| {
+        !(name.eq_ignore_ascii_case("set-cookie") && value.starts_with(&prefix))
+    });
     let cookie = state
         .session_store
         .read()
         .expect("session store lock poisoned")
-        .format_csrf_cookie(&token);
+        .format_csrf_cookie(token);
     state
         .pending_headers
         .push(("Set-Cookie".to_string(), cookie));
-    token
+}
+
+/// The current request's identity as JSON (see `_auth_identity`): the
+/// resolved auth context, else a session created earlier in this request,
+/// else "".
+fn auth_identity_json(state: &WasmState) -> String {
+    if let Some(auth) = &state.auth_context {
+        return auth.identity_json();
+    }
+    let Some(session_id) = &state.request_session_id else {
+        return String::new();
+    };
+    let data = state
+        .session_store
+        .write()
+        .expect("session store lock poisoned")
+        .get_raw(session_id);
+    data.and_then(|d| crate::session::identity_from_session_json(&d))
+        .map(|identity| {
+            crate::wasm::AuthContext {
+                user_id: identity.user_id,
+                roles: identity.roles,
+                claims: identity.claims,
+                session_id: Some(session_id.clone()),
+            }
+            .identity_json()
+        })
+        .unwrap_or_default()
 }
 
 /// Resolve the active session id for the current request: the auth context
@@ -1514,6 +1554,7 @@ fn register_session_management_functions(linker: &mut Linker<WasmState>) -> Runt
                 );
 
                 // Store as key=value under the session ID
+                let key_is_blob = key.is_empty();
                 let data = if key.is_empty() {
                     value
                 } else {
@@ -1534,6 +1575,7 @@ fn register_session_management_functions(linker: &mut Linker<WasmState>) -> Runt
                     serde_json::to_string(&obj).unwrap_or_default()
                 };
 
+                let stored_data = data.clone();
                 let session_store = caller.data().session_store.clone();
                 let stored = {
                     let mut store = session_store.write().expect("session store lock poisoned");
@@ -1546,6 +1588,19 @@ fn register_session_management_functions(linker: &mut Linker<WasmState>) -> Runt
                 // session from here on (session_create stores it, then sets the
                 // CSRF token and the cookie in the same request).
                 if caller.data().request_context.is_some() {
+                    // A new session replaces the one the request came with
+                    // (auth.login): from here on the request's identity —
+                    // what guards and auth.user(req) see — is the new one.
+                    if key_is_blob {
+                        let identity = crate::session::identity_from_session_json(&stored_data);
+                        caller.data_mut().auth_context =
+                            identity.map(|identity| crate::wasm::AuthContext {
+                                user_id: identity.user_id,
+                                roles: identity.roles,
+                                claims: identity.claims,
+                                session_id: Some(session_id.clone()),
+                            });
+                    }
                     caller.data_mut().request_session_id = Some(session_id);
                 }
                 1
@@ -1658,46 +1713,33 @@ fn register_session_management_functions(linker: &mut Linker<WasmState>) -> Runt
         )
         .map_err(|e| RuntimeError::wasm(format!("Failed to define _session_exists: {}", e)))?;
 
-    // _session_set_csrf - Store CSRF token for the current session
+    // _session_set_csrf - Replace the client's CSRF token (decision AUT-32):
+    // the `cl_csrf` cookie is set to the new token on this response. Backs
+    // auth.csrf.rotate(req) and the rotation auth.login does.
     // Args: token_ptr, token_len
-    // Returns: 1 on success, 0 if no current session
+    // Returns: 1 on success, 0 when the token is empty or unreadable
     linker
         .func_wrap(
             "env",
             "_session_set_csrf",
             |mut caller: Caller<'_, WasmState>, token_ptr: i32, token_len: i32| -> i32 {
                 let token = match read_raw_string(&mut caller, token_ptr, token_len) {
-                    Some(s) => s,
-                    None => {
+                    Some(s) if !s.is_empty() => s,
+                    _ => {
                         error!("_session_set_csrf: Failed to read token");
                         return 0;
                     }
                 };
-
-                // Get current session ID from auth context or cookie
-                let session_id = current_session_id(caller.data());
-
-                let session_id = match session_id {
-                    Some(id) => id,
-                    None => {
-                        debug!("_session_set_csrf: No active session");
-                        return 0;
-                    }
-                };
-
-                debug!("_session_set_csrf: Setting CSRF for session {}", session_id);
-                let session_store = caller.data().session_store.clone();
-                let mut store = session_store.write().expect("session store lock poisoned");
-                store.set_csrf(&session_id, &token);
+                set_client_csrf_token(caller.data_mut(), &token);
                 1
             },
         )
         .map_err(|e| RuntimeError::wasm(format!("Failed to define _session_set_csrf: {}", e)))?;
 
-    // _session_get_csrf - The CSRF token for the current client (AUT-32).
-    // With a session that holds a token: the session's token. Otherwise the
-    // token of the client's `cl_csrf` cookie; a client without one gets a new
-    // token and a `Set-Cookie` for it on this response. frame.ui renders the
+    // _session_get_csrf - The CSRF token for the current client (AUT-32):
+    // the token of the client's `cl_csrf` cookie (or one set earlier in this
+    // request); a client without one gets a new token and a `Set-Cookie` for
+    // it on this response. frame.ui renders the
     // result into the hidden `_csrf` input of every non-GET form, so forms
     // served to visitors without a session are protected too.
     // Returns: pointer to the CSRF token string
@@ -1865,7 +1907,10 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
                     if let Some(auth) = &state.auth_context {
                         serde_json::json!({
                             "user_id": auth.user_id,
-                            "role": auth.role,
+                            // The first role, for readers of the one-role
+                            // shape (frame.ui's request.auth.role).
+                            "role": auth.roles.first().cloned().unwrap_or_default(),
+                            "roles": auth.roles,
                             "session_id": auth.session_id
                         })
                         .to_string()
@@ -1904,7 +1949,7 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
 
                 let state = caller.data();
                 if let Some(auth) = &state.auth_context {
-                    if auth.role == required_role { 1 } else { 0 }
+                    if auth.has_role(&required_role) { 1 } else { 0 }
                 } else {
                     0
                 }
@@ -1927,7 +1972,7 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
                 let state = caller.data();
                 if let Some(auth) = &state.auth_context {
                     // Simple role-based check: admin can do anything
-                    if auth.role == "admin" || auth.role == permission {
+                    if auth.has_role("admin") || auth.has_role(&permission) {
                         1
                     } else {
                         0
@@ -1954,7 +1999,11 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
 
                 let state = caller.data();
                 if let Some(auth) = &state.auth_context {
-                    if roles.contains(&auth.role) { 1 } else { 0 }
+                    if roles.iter().any(|r| auth.has_role(r)) {
+                        1
+                    } else {
+                        0
+                    }
                 } else {
                     0
                 }
@@ -1988,12 +2037,17 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
                     }
                 };
 
-                let user_id = parsed.get("user_id").and_then(|v| v.as_i64()).unwrap_or(0);
+                let user_id = match parsed.get("user_id") {
+                    Some(serde_json::Value::String(s)) => s.clone(),
+                    Some(serde_json::Value::Number(n)) => n.to_string(),
+                    _ => String::new(),
+                };
                 let role = parsed
                     .get("role")
                     .and_then(|v| v.as_str())
                     .unwrap_or("user")
                     .to_string();
+                let roles = vec![role.clone()];
                 let claims = parsed
                     .get("claims")
                     .map(|v| v.to_string())
@@ -2005,7 +2059,7 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
 
                 let session = {
                     let mut store = session_store.write().expect("session store lock poisoned");
-                    store.create(user_id, &role, &claims)
+                    store.create(&user_id, roles.clone(), &claims)
                 };
 
                 let session_id = session.session_id.clone();
@@ -2016,9 +2070,11 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
                 };
 
                 caller.data_mut().pending_set_cookie = Some(set_cookie);
+                let claims_value =
+                    serde_json::from_str(&claims).unwrap_or_else(|_| serde_json::json!({}));
                 caller
                     .data_mut()
-                    .set_auth_from_session(user_id, role, session_id);
+                    .set_auth_from_session(user_id, roles, claims_value, session_id);
 
                 1
             },
@@ -2075,7 +2131,11 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
             "_auth_user_id",
             |caller: Caller<'_, WasmState>| -> i64 {
                 let state = caller.data();
-                state.auth_context.as_ref().map(|a| a.user_id).unwrap_or(0)
+                state
+                    .auth_context
+                    .as_ref()
+                    .and_then(|a| a.user_id.parse::<i64>().ok())
+                    .unwrap_or(0)
             },
         )
         .map_err(|e| RuntimeError::wasm(format!("Failed to define _auth_user_id: {}", e)))?;
@@ -2091,7 +2151,7 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
                     state
                         .auth_context
                         .as_ref()
-                        .map(|a| a.role.clone())
+                        .and_then(|a| a.roles.first().cloned())
                         .unwrap_or_default()
                 };
                 write_string_to_caller(&mut caller, &role)
@@ -2136,7 +2196,7 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
                         .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
                     serde_json::json!({
                         "id": sd.user_id,
-                        "role": sd.role,
+                        "roles": sd.roles,
                         "claims": claims,
                     })
                     .to_string()
@@ -2144,8 +2204,8 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
                 None => match &caller.data().auth_context {
                     Some(a) => serde_json::json!({
                         "id": a.user_id,
-                        "role": a.role,
-                        "claims": {},
+                        "roles": a.roles,
+                        "claims": a.claims,
                     })
                     .to_string(),
                     None => String::new(),
@@ -2161,7 +2221,7 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
         "_auth_is_admin",
         |caller: Caller<'_, WasmState>| -> i32 {
             match &caller.data().auth_context {
-                Some(a) if a.role == "admin" => 1,
+                Some(a) if a.has_role("admin") => 1,
                 _ => 0,
             }
         }
@@ -2180,21 +2240,9 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
             None => return 0,
         };
         match &caller.data().auth_context {
-            Some(a) if a.role == "admin" => 1,
-            Some(a) => {
-                let parsed = arg.trim().parse::<i64>().ok();
-                match parsed {
-                    Some(id) if id == a.user_id => 1,
-                    // Allow string match too (in case the resource id is a string).
-                    _ => {
-                        if arg == a.user_id.to_string() {
-                            1
-                        } else {
-                            0
-                        }
-                    }
-                }
-            }
+            Some(a) if a.has_role("admin") => 1,
+            Some(a) if arg.trim() == a.user_id => 1,
+            Some(_) => 0,
             _ => 0,
         }
     });
@@ -2213,8 +2261,8 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
         };
         let roles: Vec<String> = serde_json::from_str(&roles_json).unwrap_or_default();
         match &caller.data().auth_context {
-            Some(a) if a.role == "admin" => 1,
-            Some(a) if roles.iter().any(|r| r == &a.role) => 1,
+            Some(a) if a.has_role("admin") => 1,
+            Some(a) if roles.iter().any(|r| a.has_role(r)) => 1,
             _ => 0,
         }
     });
@@ -2238,12 +2286,14 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
         let user_id_str = read_raw_string(&mut caller, up, ul).unwrap_or_default();
         let role = read_raw_string(&mut caller, rp, rl).unwrap_or_else(|| "user".to_string());
         let claims = read_raw_string(&mut caller, cp, cl).unwrap_or_else(|| "{}".to_string());
-        let user_id: i64 = user_id_str.trim().parse().unwrap_or(0);
+        let user_id = user_id_str.trim().to_string();
+        let roles = vec![role.clone()];
+        let claims_value = serde_json::from_str(&claims).unwrap_or_else(|_| serde_json::json!({}));
 
         let session_store = caller.data().session_store.clone();
         let session = {
             let mut store = session_store.write().expect("session store lock poisoned");
-            store.create(user_id, &role, &claims)
+            store.create(&user_id, roles.clone(), &claims)
         };
         let sid = session.session_id.clone();
         let cookie = {
@@ -2253,7 +2303,7 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
         caller.data_mut().pending_set_cookie = Some(cookie);
         caller
             .data_mut()
-            .set_auth_from_session(user_id, role, sid.clone());
+            .set_auth_from_session(user_id, roles, claims_value, sid.clone());
         write_string_to_caller(&mut caller, &sid)
     });
 
@@ -2273,13 +2323,15 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
         let user_id_str = read_raw_string(&mut caller, up, ul).unwrap_or_default();
         let role = read_raw_string(&mut caller, rp, rl).unwrap_or_else(|| "user".to_string());
         let claims = read_raw_string(&mut caller, cp, cl).unwrap_or_else(|| "{}".to_string());
-        let user_id: i64 = user_id_str.trim().parse().unwrap_or(0);
+        let user_id = user_id_str.trim().to_string();
+        let roles = vec![role.clone()];
+        let claims_value = serde_json::from_str(&claims).unwrap_or_else(|_| serde_json::json!({}));
         let ttl = if ttl > 0 { ttl as u64 } else { 0 };
 
         let session_store = caller.data().session_store.clone();
         let session = {
             let mut store = session_store.write().expect("session store lock poisoned");
-            store.create(user_id, &role, &claims)
+            store.create(&user_id, roles.clone(), &claims)
         };
         let sid = session.session_id.clone();
         // Take the default cookie format and substitute the Max-Age with the requested ttl.
@@ -2295,7 +2347,7 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
         caller.data_mut().pending_set_cookie = Some(cookie);
         caller
             .data_mut()
-            .set_auth_from_session(user_id, role, sid.clone());
+            .set_auth_from_session(user_id, roles, claims_value, sid.clone());
         write_string_to_caller(&mut caller, &sid)
     });
 
@@ -2365,7 +2417,7 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
             .data()
             .auth_context
             .as_ref()
-            .map(|a| a.user_id.to_string())
+            .map(|a| a.user_id.clone())
             .unwrap_or_default();
         write_string_to_caller(&mut caller, &v)
     });
@@ -2380,7 +2432,7 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
             .data()
             .auth_context
             .as_ref()
-            .map(|a| a.role.clone())
+            .and_then(|a| a.roles.first().cloned())
             .unwrap_or_default();
         write_string_to_caller(&mut caller, &v)
     });
@@ -2487,22 +2539,29 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
     // Generates a cryptographically random opaque token, persists
     // (sha256(token), user_id, expires_at) in the SessionStore, and returns
     // the plaintext token as a length-prefixed string. The store never sees
-    // the plaintext, so a memory dump does not leak usable tokens.
+    // the plaintext, so a memory dump does not leak usable tokens. The user
+    // id is text (decision AUT-23).
     //
-    // Backs `auth.createResetToken(userId, ttlSeconds)` per frame.auth spec §16.
-    // Returns empty string on invalid inputs (non-positive ttl or user_id ≤ 0).
+    // Backs `auth.createResetToken(userId, ttlSeconds)`. A failure (empty
+    // user id, non-positive ttl) returns the failure pointer, which reads as
+    // "" (frame.auth raises on it).
     register_bridge_fn!(linker, "_auth_create_reset_token", |mut caller: Caller<
         '_,
         WasmState,
     >,
-                                                             user_id: i64,
+                                                             user_ptr: i32,
+                                                             user_len: i32,
                                                              ttl_seconds: i64|
      -> i32 {
         if !check_bridge_permission(&caller, "_auth_create_reset_token") {
-            return write_string_to_caller(&mut caller, "");
+            return HOST_FAILURE;
         }
-        if user_id <= 0 || ttl_seconds <= 0 {
-            return write_string_to_caller(&mut caller, "");
+        let user_id = match read_raw_string(&mut caller, user_ptr, user_len) {
+            Some(s) if !s.is_empty() => s,
+            _ => return HOST_FAILURE,
+        };
+        if ttl_seconds <= 0 {
+            return HOST_FAILURE;
         }
         // 32 bytes of entropy from two v4 UUIDs (v4 uses OS RNG). Hex-encoded
         // to a 64-char opaque token that is safe to embed in a URL.
@@ -2520,29 +2579,25 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
         let session_store = caller.data().session_store.clone();
         let inserted = {
             let mut store = session_store.write().expect("session store lock poisoned");
-            store.store_reset_token(&token_hash, user_id, ttl)
+            store.store_reset_token(&token_hash, &user_id, ttl)
         };
         if !inserted {
-            // Cryptographic collision is impossible in practice; only happens
-            // if the store already had a matching hash from a prior call
-            // this same nanosecond. Refuse rather than issue a duplicate.
             warn!(
                 "_auth_create_reset_token: hash collision for user {}",
                 user_id
             );
-            return write_string_to_caller(&mut caller, "");
+            return HOST_FAILURE;
         }
 
         write_string_to_caller(&mut caller, &token)
     });
 
-    // _auth_consume_reset_token(token) -> i64
+    // _auth_consume_reset_token(token) -> ptr
     //
     // Atomically validates the presented token and, on success, removes the
     // stored row so the token cannot be used again. Returns the associated
-    // user_id, or 0 if the token is invalid, expired, or already consumed.
-    //
-    // Backs `auth.consumeResetToken(token)` per frame.auth spec §16.
+    // user id (text), or "" when the token is invalid, expired, or already
+    // consumed (frame.auth raises on "").
     // Atomicity is provided by the SessionStore write lock — a second caller
     // racing on the same token sees the row already gone.
     register_bridge_fn!(linker, "_auth_consume_reset_token", |mut caller: Caller<
@@ -2551,13 +2606,13 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
     >,
                                                               token_ptr: i32,
                                                               token_len: i32|
-     -> i64 {
+     -> i32 {
         if !check_bridge_permission(&caller, "_auth_consume_reset_token") {
-            return 0;
+            return write_string_to_caller(&mut caller, "");
         }
         let token = match read_raw_string(&mut caller, token_ptr, token_len) {
             Some(s) if !s.is_empty() => s,
-            _ => return 0,
+            _ => return write_string_to_caller(&mut caller, ""),
         };
 
         use sha2::Digest;
@@ -2568,7 +2623,7 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
             let mut store = session_store.write().expect("session store lock poisoned");
             store.consume_reset_token(&token_hash)
         };
-        user_id.unwrap_or(0)
+        write_string_to_caller(&mut caller, &user_id.unwrap_or_default())
     });
 
     // _jwt_refresh_and_rotate(token, secret, algorithm, new_ttl_seconds) -> ptr
@@ -2665,24 +2720,49 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
         let revoke_ttl = std::time::Duration::from_secs(remaining.min(30 * 24 * 3600));
 
         // 4. Atomically check-and-consume the old jti under the write lock.
+        // The family (`fam`, shared by every token rotated from one sign-in)
+        // is revoked when a consumed token comes back (decision AUT-27): the
+        // token was stolen or replayed, so every session of that sign-in
+        // ends. A token without a family is its own family.
+        let family = payload_obj
+            .get("fam")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(old_jti.as_str())
+            .to_string();
+        // A family stays revoked as long as its longest token could live.
+        let family_ttl = std::time::Duration::from_secs(new_ttl_seconds.min(366 * 24 * 3600));
         let session_store = caller.data().session_store.clone();
-        let first_use = {
+        let used = {
             let mut store = session_store.write().expect("session store lock poisoned");
-            store.mark_jti_consumed(&old_jti, revoke_ttl)
+            let used = store.use_refresh_token(&old_jti, &family, revoke_ttl);
+            if used == crate::session::RefreshUse::Reuse {
+                store.revoke_family(&family, family_ttl);
+            }
+            used
         };
-        if !first_use {
-            // Replay attempt (AUTH-J009). Do not issue a new token.
-            warn!(
-                "_jwt_refresh_and_rotate: replay of consumed jti={}",
-                old_jti
-            );
-            return write_string_to_caller(&mut caller, "");
+        match used {
+            crate::session::RefreshUse::First => {}
+            crate::session::RefreshUse::Reuse => {
+                warn!(
+                    "_jwt_refresh_and_rotate: reuse of consumed jti={}; refresh family revoked",
+                    old_jti
+                );
+                return write_string_to_caller(&mut caller, "");
+            }
+            crate::session::RefreshUse::Revoked => {
+                warn!("_jwt_refresh_and_rotate: token of a revoked family refused");
+                return write_string_to_caller(&mut caller, "");
+            }
         }
 
-        // 5. Build the new payload: keep original claims, refresh iat/exp/jti.
+        // 5. Build the new payload: keep original claims and family, refresh
+        // iat/nbf/exp/jti.
         let new_jti = uuid::Uuid::new_v4().to_string();
         let new_exp = now_secs.saturating_add(new_ttl_seconds as i64);
         payload_obj.insert("iat".to_string(), serde_json::Value::from(now_secs));
+        payload_obj.insert("nbf".to_string(), serde_json::Value::from(now_secs));
+        payload_obj.insert("fam".to_string(), serde_json::Value::from(family));
         payload_obj.insert("exp".to_string(), serde_json::Value::from(new_exp));
         payload_obj.insert("jti".to_string(), serde_json::Value::from(new_jti));
 
@@ -2711,6 +2791,123 @@ fn register_session_auth_functions(linker: &mut Linker<WasmState>) -> RuntimeRes
         };
 
         write_string_to_caller(&mut caller, &new_token)
+    });
+
+    // _jwt_revoke(token, secret, algorithm) -> boolean
+    //
+    // Revokes the refresh-token family of a valid refresh token (sign-out
+    // everywhere for that sign-in): no token of the family refreshes again.
+    // Backs auth.jwt.revoke(req). Returns 0 for a token that does not verify
+    // (bad signature, expired) or is not a refresh token.
+    register_bridge_fn!(linker, "_jwt_revoke", |mut caller: Caller<
+        '_,
+        WasmState,
+    >,
+                                                token_ptr: i32,
+                                                token_len: i32,
+                                                secret_ptr: i32,
+                                                secret_len: i32,
+                                                _algo_ptr: i32,
+                                                _algo_len: i32|
+     -> i32 {
+        if !check_bridge_permission(&caller, "_jwt_revoke") {
+            return 0;
+        }
+        let token = match read_raw_string(&mut caller, token_ptr, token_len) {
+            Some(s) if !s.is_empty() => s,
+            _ => return 0,
+        };
+        let secret = match read_raw_string(&mut caller, secret_ptr, secret_len) {
+            Some(s) if !s.is_empty() => s,
+            _ => return 0,
+        };
+        let verify_result = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                let mut crypto = host_bridge::CryptoBridge::new();
+                crypto
+                    .call(
+                        "verify_jwt",
+                        serde_json::json!({ "token": token, "secret": secret }),
+                    )
+                    .await
+            })
+        });
+        let payload = match verify_result {
+            Ok(v) if v["ok"] == true => v["data"].clone(),
+            _ => return 0,
+        };
+        if payload.get("typ").and_then(|v| v.as_str()) != Some("refresh") {
+            return 0;
+        }
+        let family = match payload
+            .get("fam")
+            .or_else(|| payload.get("jti"))
+            .and_then(|v| v.as_str())
+        {
+            Some(f) if !f.is_empty() => f.to_string(),
+            _ => return 0,
+        };
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let exp = payload.get("exp").and_then(|v| v.as_i64()).unwrap_or(0);
+        let ttl = std::time::Duration::from_secs((exp - now_secs).clamp(0, 366 * 24 * 3600) as u64);
+        let session_store = caller.data().session_store.clone();
+        session_store
+            .write()
+            .expect("session store lock poisoned")
+            .revoke_family(&family, ttl);
+        1
+    });
+
+    // _auth_identity() -> ptr
+    //
+    // The identity of the current request as JSON — `{"userId","roles",
+    // "claims","method"}`, method "session" or "token" — or "" when nobody is
+    // signed in. A session created earlier in this request (auth.login)
+    // counts; one ended in it (auth.logout) does not. Backs auth.user(req).
+    register_bridge_fn!(linker, "_auth_identity", |mut caller: Caller<
+        '_,
+        WasmState,
+    >|
+     -> i32 {
+        if !check_bridge_permission(&caller, "_auth_identity") {
+            return write_string_to_caller(&mut caller, "");
+        }
+        let json = auth_identity_json(caller.data());
+        write_string_to_caller(&mut caller, &json)
+    });
+
+    // _http_route_csrf_exempt(method, path) -> boolean
+    //
+    // Exempts a registered route from the CSRF check: the route was declared
+    // with the csrf("exempt") modifier (decision AUT-14), for webhooks and
+    // bearer-only APIs. frame.server calls it at start-up after the route's
+    // own registration. Returns 1.
+    register_bridge_fn!(linker, "_http_route_csrf_exempt", |mut caller: Caller<
+        '_,
+        WasmState,
+    >,
+                                                            method_ptr: i32,
+                                                            method_len: i32,
+                                                            path_ptr: i32,
+                                                            path_len: i32|
+     -> i32 {
+        let method_str = read_raw_string(&mut caller, method_ptr, method_len).unwrap_or_default();
+        let path = read_raw_string(&mut caller, path_ptr, path_len).unwrap_or_default();
+        let method = match HttpMethod::parse(&method_str) {
+            Ok(m) => m,
+            Err(e) => {
+                error!(
+                    "_http_route_csrf_exempt: invalid method '{}': {}",
+                    method_str, e
+                );
+                return 0;
+            }
+        };
+        caller.data().router.set_csrf_exempt(method, path);
+        1
     });
 
     Ok(())

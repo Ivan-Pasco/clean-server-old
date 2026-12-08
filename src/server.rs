@@ -1150,10 +1150,10 @@ async fn handle_request_inner(
 
         // Check role if required
         if let Some(required_role) = &route_handler.required_role {
+            // Roles do not inherit: the user must hold the role itself.
             let has_role = auth_context
                 .as_ref()
-                .map(|ctx| ctx.role == *required_role || ctx.role == "admin")
-                .unwrap_or(false);
+                .is_some_and(|ctx| ctx.has_role(required_role));
 
             if !has_role {
                 debug!(
@@ -1161,8 +1161,8 @@ async fn handle_request_inner(
                     required_role,
                     auth_context
                         .as_ref()
-                        .map(|c| c.role.as_str())
-                        .unwrap_or("none")
+                        .map(|c| c.roles.join(","))
+                        .unwrap_or_else(|| "none".to_string())
                 );
                 return Response::builder()
                     .status(StatusCode::FORBIDDEN)
@@ -1176,14 +1176,19 @@ async fn handle_request_inner(
         }
     }
 
-    // CSRF protection for mutating requests (AUT-32).
-    if let Some(rejection) = csrf_failure(
-        &method,
-        &headers,
-        &body_bytes,
-        auth_context.as_ref(),
-        &state.wasm,
-    ) {
+    // CSRF protection for mutating requests (AUT-32), unless the route is
+    // declared csrf("exempt") (AUT-14).
+    if !state
+        .router
+        .is_csrf_exempt(route_handler.method, &route_handler.path)
+        && let Some(rejection) = csrf_failure(
+            &method,
+            &headers,
+            &body_bytes,
+            auth_context.as_ref(),
+            &state.wasm,
+        )
+    {
         return rejection;
     }
     // The session the request's cookie resolved, kept alive below.
@@ -1510,22 +1515,21 @@ fn keep_session_cookie_alive(
     }
 }
 
-/// CSRF protection (AUTH-S006 / AUTH-S007, decision AUT-32; frame.auth
-/// `csrf: enabled`, on by default) for POST / PUT / PATCH / DELETE.
+/// CSRF protection (decisions AUT-14, AUT-32) for POST / PUT / PATCH /
+/// DELETE, on whenever the program uses the auth library.
 ///
-/// The token comes in the `X-CSRF-Token` header or the `_csrf` form field
-/// (the hidden input frame.ui adds to non-GET forms) and must equal the
-/// client's token, compared in constant time:
+/// Every client has one CSRF token, kept in its `cl_csrf` cookie (double
+/// submit), with or without a session. The token comes in the
+/// `X-CSRF-Token` header or the `_csrf` form field (the hidden input
+/// frame.ui adds to non-GET forms) and must equal the cookie's token,
+/// compared in constant time. So anonymous forms such as login and
+/// register are checked as well as signed-in ones.
 ///
-/// - a request with a live session cookie: the session's token or the
-///   client's `cl_csrf` cookie token;
-/// - a request without a session that carries the `cl_csrf` cookie: that
-///   cookie's token (double submit) — anonymous forms such as login and
-///   register are checked too;
-/// - a request without a session and without the cookie is refused when a
-///   browser marks it cross-site (`Sec-Fetch-Site`, or an `Origin` that is
-///   not this host): it cannot hold a token. Same-origin requests and
-///   clients that are not browsers (webhooks, API clients) pass.
+/// A request that carries neither the `cl_csrf` cookie nor a session cookie
+/// is refused only when a browser marks it cross-site (`Sec-Fetch-Site`, or
+/// an `Origin` that is not this host): it cannot hold a token. Same-origin
+/// requests and clients that are not browsers (webhooks, API clients) pass.
+/// A request with a session cookie but no `cl_csrf` cookie is refused.
 ///
 /// `Authorization: Bearer` requests are exempt: a browser never attaches
 /// that header to a cross-site request. Returns the 403 response for a
@@ -1550,47 +1554,38 @@ fn csrf_failure(
     if bearer {
         return None;
     }
-    let session_id = auth.and_then(|a| a.session_id.as_deref());
-    let session_token = {
-        let store = wasm.session_store().read().expect("store lock poisoned");
-        if !store.csrf_enabled() {
-            return None;
-        }
-        session_id.and_then(|id| store.get_csrf(id))
-    };
+    if !wasm
+        .session_store()
+        .read()
+        .expect("store lock poisoned")
+        .csrf_enabled()
+    {
+        return None;
+    }
+    let has_session = auth.is_some_and(|a| a.session_id.is_some());
     let cookie_token = headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .find_map(crate::session::csrf_token_from_cookie_header);
 
-    if session_id.is_none() && cookie_token.is_none() {
-        if !is_cross_site_browser_request(headers) {
+    let Some(expected) = cookie_token else {
+        if !has_session && !is_cross_site_browser_request(headers) {
             return None;
         }
-        debug!("CSRF: cross-site request without a CSRF cookie refused");
+        debug!("CSRF: request without a CSRF cookie refused");
         return Some(csrf_rejection());
-    }
+    };
 
     let provided = headers
         .get("x-csrf-token")
         .and_then(|v| v.to_str().ok())
         .map(|v| v.trim().to_string())
         .or_else(|| csrf_form_field(headers, body));
-    let valid = provided.is_some_and(|provided| {
-        [session_token, cookie_token]
-            .into_iter()
-            .flatten()
-            .filter(|expected| !expected.is_empty())
-            .any(|expected| constant_time_eq(expected.as_bytes(), provided.as_bytes()))
-    });
-    if valid {
+    if provided.is_some_and(|provided| constant_time_eq(expected.as_bytes(), provided.as_bytes())) {
         return None;
     }
-    debug!(
-        "CSRF token missing or invalid ({})",
-        session_id.map_or("no session".to_string(), |id| format!("session {}", id))
-    );
+    debug!("CSRF token missing or invalid");
     Some(csrf_rejection())
 }
 
@@ -1735,7 +1730,8 @@ fn extract_auth_from_headers(headers: &HeaderMap, wasm: &WasmInstance) -> Option
             );
             return Some(AuthContext {
                 user_id: identity.user_id,
-                role: identity.role,
+                roles: identity.roles,
+                claims: identity.claims,
                 session_id: Some(session_id),
             });
         }
@@ -1752,7 +1748,8 @@ fn extract_auth_from_headers(headers: &HeaderMap, wasm: &WasmInstance) -> Option
     debug!("Verified bearer token for user {}", identity.user_id);
     Some(AuthContext {
         user_id: identity.user_id,
-        role: identity.role,
+        roles: identity.roles,
+        claims: identity.claims,
         session_id: None,
     })
 }
@@ -1854,7 +1851,7 @@ mod tests {
     /// [`auth_module`] with extra exported functions (WAT text).
     fn auth_module_with(extra: &str) -> Vec<u8> {
         let cookie = "app.sid=probe; Path=/; SameSite=Lax; HttpOnly; Max-Age=300";
-        let claims = r#"{"sub":7,"role":"user"}"#;
+        let claims = r#"{"sub":"7","roles":["user"],"claims":{}}"#;
         let token = "abc.def.g";
         let wat = format!(
             r#"(module
@@ -1915,16 +1912,18 @@ mod tests {
             assert_eq!(store.config().timeout_seconds, 300);
         }
 
-        // A session made by auth.session.create (raw blob) is recognised
-        // through the configured cookie name.
+        // A session made by auth.login (raw blob) is recognised through the
+        // configured cookie name.
+        // Updated: convergence decision 04-libraries AUT-03/AUT-23 (text user
+        // id, list of roles).
         wasm.session_store().write().unwrap().store_raw(
             "s1",
-            r#"{"userId":5,"claims":{"role":"editor"},"expiry":0}"#,
+            r#"{"userId":"5","roles":["editor"],"claims":{},"expiry":0}"#,
         );
         let ctx = extract_auth_from_headers(&headers(&[(header::COOKIE, "app.sid=s1")]), &wasm)
             .expect("session cookie recognised");
-        assert_eq!(ctx.user_id, 5);
-        assert_eq!(ctx.role, "editor");
+        assert_eq!(ctx.user_id, "5");
+        assert_eq!(ctx.roles, vec!["editor".to_string()]);
         assert_eq!(ctx.session_id.as_deref(), Some("s1"));
         // Hardcoded legacy names are no longer the session cookie.
         assert!(
@@ -1937,8 +1936,8 @@ mod tests {
             &wasm,
         )
         .expect("valid bearer token");
-        assert_eq!(ctx.user_id, 7);
-        assert_eq!(ctx.role, "user");
+        assert_eq!(ctx.user_id, "7");
+        assert!(ctx.has_role("user"));
         assert!(ctx.session_id.is_none());
         assert!(
             extract_auth_from_headers(
@@ -1961,57 +1960,64 @@ mod tests {
         wasm.session_store()
             .write()
             .unwrap()
-            .store_raw("s1", r#"{"userId":5,"claims":{"role":"user"}}"#);
+            .store_raw("s1", r#"{"userId":"5","roles":["user"],"claims":{}}"#);
         wasm
     }
 
-    /// frame.auth with `csrf: enabled` (the default) and a session `s1`
-    /// whose CSRF token is `tok-1`.
+    /// A frame.auth application (the CSRF check is on) with a session `s1`.
     fn csrf_app() -> WasmInstance {
-        let wasm =
-            session_app(r#"(func (export "__auth_csrf_enabled") (result i32) (i32.const 1))"#);
-        wasm.session_store()
-            .write()
-            .unwrap()
-            .set_csrf("s1", "tok-1");
-        wasm
+        session_app(r#"(func (export "__auth_csrf_enabled") (result i32) (i32.const 1))"#)
     }
 
     fn cookie_auth(session_id: &str) -> AuthContext {
         AuthContext {
-            user_id: 5,
-            role: "user".to_string(),
+            user_id: "5".to_string(),
+            roles: vec!["user".to_string()],
+            claims: serde_json::json!({}),
             session_id: Some(session_id.to_string()),
         }
     }
 
+    // Updated: convergence decision 04-libraries AUT-32 — one CSRF token per
+    // client, in the cl_csrf cookie, for signed-in and anonymous requests
+    // alike; there is no session-held token and no global off switch (AUT-14).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn session_authenticated_mutations_need_the_csrf_token() {
+    async fn signed_in_mutations_need_the_cookie_token() {
         let wasm = csrf_app();
         let auth = cookie_auth("s1");
         let fails =
             |method: Method, headers: &HeaderMap, body: &str, auth: Option<&AuthContext>| {
                 csrf_failure(&method, headers, body.as_bytes(), auth, &wasm).map(|r| r.status())
             };
-        let none = HeaderMap::new();
+        let name = |n: &'static str| header::HeaderName::from_static(n);
+        let cookie = headers(&[(header::COOKIE, "app.sid=s1; cl_csrf=tok-1")]);
 
         // No token, a wrong token: 403 for every mutating method.
         for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
             assert_eq!(
-                fails(method, &none, "", Some(&auth)),
+                fails(method, &cookie, "", Some(&auth)),
                 Some(StatusCode::FORBIDDEN)
             );
         }
-        let wrong = headers(&[(header::HeaderName::from_static("x-csrf-token"), "tok-2")]);
+        let wrong = headers(&[
+            (header::COOKIE, "app.sid=s1; cl_csrf=tok-1"),
+            (name("x-csrf-token"), "tok-2"),
+        ]);
         assert_eq!(
             fails(Method::POST, &wrong, "", Some(&auth)),
             Some(StatusCode::FORBIDDEN)
         );
 
         // The X-CSRF-Token header, or the _csrf field of a form body.
-        let good = headers(&[(header::HeaderName::from_static("x-csrf-token"), "tok-1")]);
+        let good = headers(&[
+            (header::COOKIE, "app.sid=s1; cl_csrf=tok-1"),
+            (name("x-csrf-token"), "tok-1"),
+        ]);
         assert_eq!(fails(Method::POST, &good, "", Some(&auth)), None);
-        let form = headers(&[(header::CONTENT_TYPE, "application/x-www-form-urlencoded")]);
+        let form = headers(&[
+            (header::COOKIE, "app.sid=s1; cl_csrf=tok-1"),
+            (header::CONTENT_TYPE, "application/x-www-form-urlencoded"),
+        ]);
         assert_eq!(
             fails(Method::POST, &form, "name=a&_csrf=tok-1", Some(&auth)),
             None
@@ -2020,38 +2026,32 @@ mod tests {
             fails(Method::POST, &form, "name=a&_csrf=tok-2", Some(&auth)),
             Some(StatusCode::FORBIDDEN)
         );
-        let multipart = headers(&[(header::CONTENT_TYPE, "multipart/form-data; boundary=XyZ")]);
+        let multipart = headers(&[
+            (header::COOKIE, "app.sid=s1; cl_csrf=tok-1"),
+            (header::CONTENT_TYPE, "multipart/form-data; boundary=XyZ"),
+        ]);
         let body = "--XyZ\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhello\r\n--XyZ\r\nContent-Disposition: form-data; name=\"_csrf\"\r\n\r\ntok-1\r\n--XyZ--\r\n";
         assert_eq!(fails(Method::POST, &multipart, body, Some(&auth)), None);
 
-        // GET / HEAD, requests without a session cookie and bearer-token
-        // requests need no token (AUTH-S007).
-        assert_eq!(fails(Method::GET, &none, "", Some(&auth)), None);
-        assert_eq!(fails(Method::HEAD, &none, "", Some(&auth)), None);
-        assert_eq!(fails(Method::POST, &none, "", None), None);
-        let bearer = AuthContext {
-            session_id: None,
-            ..cookie_auth("s1")
-        };
-        assert_eq!(fails(Method::POST, &none, "", Some(&bearer)), None);
-
-        // A session without a CSRF token cannot pass the check.
-        wasm.session_store()
-            .write()
-            .unwrap()
-            .store_raw("s2", r#"{"userId":6,"claims":{}}"#);
-        let empty = headers(&[(header::HeaderName::from_static("x-csrf-token"), "")]);
+        // A signed-in browser without the CSRF cookie cannot pass.
+        let session_only = headers(&[
+            (header::COOKIE, "app.sid=s1"),
+            (name("x-csrf-token"), "tok-1"),
+        ]);
         assert_eq!(
-            fails(Method::POST, &empty, "", Some(&cookie_auth("s2"))),
+            fails(Method::POST, &session_only, "", Some(&auth)),
             Some(StatusCode::FORBIDDEN)
         );
 
-        // csrf: enabled = false turns the check off.
-        wasm.session_store()
-            .write()
-            .unwrap()
-            .set_csrf_enabled(false);
-        assert_eq!(fails(Method::POST, &none, "", Some(&auth)), None);
+        // GET / HEAD and bearer-token requests need no token.
+        assert_eq!(fails(Method::GET, &cookie, "", Some(&auth)), None);
+        assert_eq!(fails(Method::HEAD, &cookie, "", Some(&auth)), None);
+        let bearer = headers(&[(header::AUTHORIZATION, "Bearer abc.def.g")]);
+        let bearer_auth = AuthContext {
+            session_id: None,
+            ..cookie_auth("s1")
+        };
+        assert_eq!(fails(Method::POST, &bearer, "", Some(&bearer_auth)), None);
     }
 
     /// Decision AUT-32 (issue #35): anonymous unsafe requests are checked
@@ -2109,23 +2109,23 @@ mod tests {
             (name("sec-fetch-site"), "cross-site"),
         ]);
         assert_eq!(fails(&bearer, "", None), None);
+    }
 
-        // With a session, the cookie token is accepted as well as the
-        // session's token.
-        let auth = cookie_auth("s1");
-        let session_cookie_token = headers(&[
-            (header::COOKIE, "cl_csrf=abc"),
-            (name("x-csrf-token"), "abc"),
-        ]);
-        assert_eq!(fails(&session_cookie_token, "", Some(&auth)), None);
-
-        // csrf: enabled = false turns the whole check off.
-        wasm.session_store()
-            .write()
-            .unwrap()
-            .set_csrf_enabled(false);
-        assert_eq!(fails(&cross_origin, "", None), None);
-        assert_eq!(fails(&cookie_only, "", None), None);
+    /// A program without the auth library has no CSRF check.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_csrf_check_without_the_auth_library() {
+        let without =
+            WasmInstance::from_bytes(&auth_module(), crate::router::create_shared_router())
+                .expect("load module");
+        without.initialize().expect("initialize");
+        let cross = headers(&[(
+            header::HeaderName::from_static("sec-fetch-site"),
+            "cross-site",
+        )]);
+        assert_eq!(
+            csrf_failure(&Method::POST, &cross, b"", None, &without).map(|r| r.status()),
+            None
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
