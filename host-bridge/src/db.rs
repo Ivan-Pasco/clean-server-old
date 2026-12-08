@@ -88,6 +88,17 @@ impl DatabaseDriver {
         }
     }
 
+    /// The statements of migration SQL in the units this driver runs: SQLite
+    /// runs a list of statements as one (trigger bodies keep their `;`);
+    /// PostgreSQL and MySQL prepare one command at a time.
+    pub fn migration_statements(&self, sql: &str) -> Vec<String> {
+        match self {
+            Self::Sqlite(_) if !sql.trim().is_empty() => vec![sql.to_string()],
+            Self::Sqlite(_) => Vec::new(),
+            Self::Postgres(_) | Self::MySql(_) => split_sql_statements(sql),
+        }
+    }
+
     /// Execute a SELECT query and return rows as JSON
     pub async fn query(
         &self,
@@ -1436,8 +1447,11 @@ impl DbBridge {
 
             info!("Applying migration: {}", migration.name);
 
-            if !migration.up_sql.is_empty() {
-                if let Err(e) = driver.execute(&migration.up_sql, &[]).await {
+            // One statement at a time: PostgreSQL and MySQL prepare a
+            // single command, so `up:` with several lines must not be sent
+            // as one statement.
+            for statement in driver.migration_statements(&migration.up_sql) {
+                if let Err(e) = driver.execute(&statement, &[]).await {
                     warn!("Migration '{}' failed: {}", migration.name, e);
                     return Err(anyhow::anyhow!(
                         "Migration '{}' failed: {}",
@@ -2533,12 +2547,14 @@ impl DbBridge {
             }
         };
 
-        if let Err(e) = driver.execute(&entry.down_sql, &[]).await {
-            let (code, msg) = self.categorize_error(&e.to_string());
-            return Ok(json!({
-                "ok": false,
-                "err": { "code": code, "message": msg, "details": {} }
-            }));
+        for statement in driver.migration_statements(&entry.down_sql) {
+            if let Err(e) = driver.execute(&statement, &[]).await {
+                let (code, msg) = self.categorize_error(&e.to_string());
+                return Ok(json!({
+                    "ok": false,
+                    "err": { "code": code, "message": msg, "details": {} }
+                }));
+            }
         }
 
         let _ = driver
@@ -2691,6 +2707,81 @@ impl DbBridge {
         } else {
             sanitized
         }
+    }
+}
+
+/// The statements of a migration's SQL text, split on `;` outside quotes
+/// and comments; blank statements are dropped.
+pub fn split_sql_statements(sql: &str) -> Vec<String> {
+    let mut statements = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = sql.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                current.push(c);
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '\'' | '"' | '`' => {
+                    quote = Some(c);
+                    current.push(c);
+                }
+                '-' if chars.peek() == Some(&'-') => {
+                    for d in chars.by_ref() {
+                        if d == '\n' {
+                            current.push('\n');
+                            break;
+                        }
+                    }
+                }
+                ';' => {
+                    let statement = current.trim().to_string();
+                    if !statement.is_empty() {
+                        statements.push(statement);
+                    }
+                    current.clear();
+                }
+                _ => current.push(c),
+            },
+        }
+    }
+    let statement = current.trim().to_string();
+    if !statement.is_empty() {
+        statements.push(statement);
+    }
+    statements
+}
+
+#[cfg(test)]
+mod split_sql_tests {
+    use super::split_sql_statements;
+
+    #[test]
+    fn splits_statements_outside_quotes() {
+        assert_eq!(
+            split_sql_statements("CREATE TABLE a (x TEXT DEFAULT 'a;b'); CREATE INDEX i ON a (x);"),
+            vec![
+                "CREATE TABLE a (x TEXT DEFAULT 'a;b')".to_string(),
+                "CREATE INDEX i ON a (x)".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn one_statement_stays_whole() {
+        assert_eq!(split_sql_statements("DROP TABLE a"), vec!["DROP TABLE a".to_string()]);
+    }
+
+    #[test]
+    fn comments_are_dropped() {
+        assert_eq!(
+            split_sql_statements("-- note; here\nDROP TABLE a"),
+            vec!["DROP TABLE a".to_string()]
+        );
     }
 }
 
