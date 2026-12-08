@@ -1424,9 +1424,7 @@ async fn handle_request_inner(
             let http_err = HttpError::from(e);
             let status =
                 StatusCode::from_u16(http_err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-            if let Some(page) =
-                error_page_response(&state, status, &method, &uri, &headers, None)
-            {
+            if let Some(page) = error_page_response(&state, status, &method, &uri, &headers, None) {
                 return page;
             }
             Response::builder()

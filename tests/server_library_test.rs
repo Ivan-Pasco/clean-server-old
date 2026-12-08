@@ -145,8 +145,18 @@ fn module(opts: &ModuleOptions) -> Vec<u8> {
             raw("nf_h")
         )
         .unwrap();
-        writeln!(main, "(drop (call $error_page (i64.const 404) {}))", raw("nf_h")).unwrap();
-        writeln!(main, "(drop (call $error_page (i64.const 500) {}))", raw("oops_h")).unwrap();
+        writeln!(
+            main,
+            "(drop (call $error_page (i64.const 404) {}))",
+            raw("nf_h")
+        )
+        .unwrap();
+        writeln!(
+            main,
+            "(drop (call $error_page (i64.const 500) {}))",
+            raw("oops_h")
+        )
+        .unwrap();
     }
     if opts.cors_and_csp {
         writeln!(
@@ -516,14 +526,24 @@ async fn a_failing_handler_gets_the_500_page() {
     for path in ["/trap", "/raise"] {
         let reply = request(&server, reqwest::Method::GET, path, None, BROWSER).await;
         assert_eq!(reply.status, 500, "{path}");
-        assert_eq!(reply.body, "<!DOCTYPE html><h1>Something broke</h1>", "{path}");
+        assert_eq!(
+            reply.body, "<!DOCTYPE html><h1>Something broke</h1>",
+            "{path}"
+        );
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_clients_and_other_methods_keep_the_envelope() {
     let server = start(&PAGES);
-    let api = request(&server, reqwest::Method::GET, "/missing", None, Some("application/json")).await;
+    let api = request(
+        &server,
+        reqwest::Method::GET,
+        "/missing",
+        None,
+        Some("application/json"),
+    )
+    .await;
     assert_eq!(api.status, 404);
     assert!(api.body.contains("NOT_FOUND"), "{}", api.body);
     let post = request(&server, reqwest::Method::POST, "/missing", None, BROWSER).await;
