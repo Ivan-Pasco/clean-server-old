@@ -1441,6 +1441,15 @@ fn handler_response_to_axum_response(handler_response: crate::wasm::HandlerRespo
         return builder.body(Body::empty()).expect("response builder");
     }
 
+    if let Some(bytes) = handler_response.body_bytes {
+        return binary_response(
+            bytes,
+            handler_response.status,
+            handler_response.set_cookie,
+            handler_response.headers,
+        );
+    }
+
     let explicit_content_type = handler_response
         .headers
         .iter()
@@ -1483,6 +1492,44 @@ fn handler_response_to_axum_response(handler_response: crate::wasm::HandlerRespo
     let body = inject_head_tags(handler_response.body, handler_response.head_links);
 
     builder.body(Body::from(body)).expect("response builder")
+}
+
+/// The response for a binary body set by `_http_respond_bytes`: the bytes
+/// are sent exactly as given with a matching Content-Length, under the
+/// Content-Type the handler set (no charset added, no head-tag injection);
+/// `application/octet-stream` when it set none.
+fn binary_response(
+    bytes: Vec<u8>,
+    status: Option<u16>,
+    set_cookie: Option<String>,
+    headers: Vec<(String, String)>,
+) -> Response {
+    let status = status
+        .and_then(|s| StatusCode::from_u16(s).ok())
+        .unwrap_or(StatusCode::OK);
+    // The last Content-Type the handler set wins.
+    let content_type = headers
+        .iter()
+        .rev()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.clone())
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_LENGTH, bytes.len());
+    if let Some(cookie) = set_cookie {
+        builder = builder.header(header::SET_COOKIE, cookie);
+    }
+    for (name, value) in headers {
+        if !name.eq_ignore_ascii_case("content-type")
+            && !name.eq_ignore_ascii_case("content-length")
+        {
+            builder = builder.header(name.as_str(), value.as_str());
+        }
+    }
+    builder.body(Body::from(bytes)).expect("response builder")
 }
 
 /// AUTH-S008: `timeoutMinutes` is an inactivity timeout. The session store
@@ -1667,43 +1714,14 @@ fn csrf_form_field(headers: &HeaderMap, body: &[u8]) -> Option<String> {
             .find(|(k, _)| k == "_csrf")
             .map(|(_, v)| v.into_owned()),
         "multipart/form-data" => {
-            let boundary = content_type.split(';').skip(1).find_map(|param| {
-                let (k, v) = param.split_once('=')?;
-                k.trim()
-                    .eq_ignore_ascii_case("boundary")
-                    .then(|| v.trim().trim_matches('"').to_string())
-            })?;
-            multipart_field(body, &boundary, "_csrf")
+            let boundary = crate::multipart::boundary(content_type)?;
+            crate::multipart::parse(body, &boundary)?
+                .into_iter()
+                .find(|part| !part.is_file() && part.name == "_csrf")
+                .map(|part| String::from_utf8_lossy(&part.content).into_owned())
         }
         _ => None,
     }
-}
-
-/// The value of the form field `name` in a multipart/form-data body.
-fn multipart_field(body: &[u8], boundary: &str, name: &str) -> Option<String> {
-    let text = String::from_utf8_lossy(body);
-    let delimiter = format!("--{}", boundary);
-    for part in text.split(delimiter.as_str()) {
-        let part = part.strip_prefix("\r\n").unwrap_or(part);
-        let Some((head, value)) = part.split_once("\r\n\r\n") else {
-            continue;
-        };
-        let names_field = head.lines().any(|line| {
-            let mut fields = line.split(';').map(str::trim);
-            fields
-                .next()
-                .is_some_and(|h| h.to_ascii_lowercase().starts_with("content-disposition:"))
-                && fields.any(|param| {
-                    param.split_once('=').is_some_and(|(k, v)| {
-                        k.trim() == "name" && v.trim().trim_matches('"') == name
-                    })
-                })
-        });
-        if names_field {
-            return Some(value.strip_suffix("\r\n").unwrap_or(value).to_string());
-        }
-    }
-    None
 }
 
 /// Compare two byte strings in time that does not depend on where they differ.
@@ -2144,6 +2162,7 @@ mod tests {
         let response = |set_cookie: Option<&str>, headers: Vec<(String, String)>| {
             crate::wasm::HandlerResponse {
                 body: String::new(),
+                body_bytes: None,
                 set_cookie: set_cookie.map(str::to_string),
                 headers,
                 redirect: None,
@@ -2299,5 +2318,83 @@ mod tests {
         assert_eq!(resolved[0].name, "frontend.wasm");
         assert_eq!(resolved[0].absolute_path, dist.join("frontend.wasm"));
         assert!(resolved[0].public);
+    }
+
+    /// A handler that sends a binary body with `_http_respond_bytes` and
+    /// returns `""` (frame.server's `res.binary`): the HTTP response carries
+    /// exactly those bytes — 0x00, 0xFF and invalid UTF-8 included — with a
+    /// matching Content-Length and the Content-Type as given.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn binary_handler_body_reaches_the_response_byte_for_byte() {
+        let wat = r#"(module
+  (import "env" "_http_respond_bytes" (func $rb (param i64 i32 i32 i32) (result i32)))
+  (import "env" "_http_set_header" (func $sh (param i32 i32 i32 i32)))
+  (memory (export "memory") 1)
+  (global $heap (export "__heap_ptr") (mut i32) (i32.const 8192))
+  (data (i32.const 512) "\07\00\00\00\00\ff\c3\28\00\fe\0a")
+  (data (i32.const 600) "image/png")
+  (data (i32.const 640) "X-Kind")
+  (data (i32.const 660) "raw")
+  (data (i32.const 700) "\00\00\00\00")
+  (func (export "malloc") (param $n i32) (result i32)
+    (local $p i32)
+    (local.set $p (global.get $heap))
+    (global.set $heap (i32.add (global.get $heap) (local.get $n)))
+    (local.get $p))
+  (func (export "main"))
+  (func (export "binary") (result i32)
+    (call $sh (i32.const 640) (i32.const 6) (i32.const 660) (i32.const 3))
+    (drop (call $rb (i64.const 201) (i32.const 600) (i32.const 9) (i32.const 512)))
+    (i32.const 700))
+  (func (export "binary_returns_zero") (result i32)
+    (call $rb (i64.const 200) (i32.const 600) (i32.const 0) (i32.const 512)))
+)"#;
+        let wasm = WasmInstance::from_bytes(
+            &wat::parse_str(wat).expect("binary module WAT"),
+            crate::router::create_shared_router(),
+        )
+        .expect("load module");
+        wasm.initialize().expect("initialize");
+        let request = || RequestContext {
+            method: "GET".to_string(),
+            path: "/file".to_string(),
+            headers: Vec::new(),
+            body: String::new(),
+            body_bytes: None,
+            params: HashMap::new(),
+            query: HashMap::new(),
+            peer_addr: None,
+        };
+        let expected: &[u8] = &[0x00, 0xFF, 0xC3, 0x28, 0x00, 0xFE, 0x0A];
+
+        let handler_response = wasm
+            .call_handler_with_auth("binary", request(), None)
+            .expect("handler runs");
+        assert_eq!(handler_response.body_bytes.as_deref(), Some(expected));
+        let response = handler_response_to_axum_response(handler_response);
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+        assert_eq!(response.headers()[header::CONTENT_LENGTH], "7");
+        assert_eq!(response.headers()["x-kind"], "raw");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert_eq!(&body[..], expected);
+
+        // The handler's own return value (here the bridge's 0) is ignored,
+        // and an empty Content-Type falls back to application/octet-stream.
+        let response = handler_response_to_axum_response(
+            wasm.call_handler_with_auth("binary_returns_zero", request(), None)
+                .expect("handler runs"),
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/octet-stream"
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert_eq!(&body[..], expected);
     }
 }

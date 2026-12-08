@@ -103,6 +103,8 @@ fn expand_param_type(t: &str) -> Vec<&str> {
         // callee reads a length prefix (or other framing) from that address.
         // Mirrors the return-type expansion above.
         "ptr" => vec!["i32"],
+        // "bytes" is one i32 pointer to a [4-byte LE length][bytes] buffer.
+        "bytes" => vec!["i32"],
         other => panic!(
             "Unknown parameter type in function-registry.toml: '{}'. \
              Update expand_param_type() in bridge_compliance_test.rs if a new type was added.",
@@ -123,6 +125,7 @@ fn expand_return_type(t: &str) -> Option<&str> {
         "number" => Some("f64"),
         // "any" is a Clean Language boxed-any pointer (i32 heap address).
         "any" => Some("i32"),
+        "bytes" => Some("i32"),
         other => panic!(
             "Unknown return type in function-registry.toml: '{}'. \
              Update expand_return_type() in bridge_compliance_test.rs if a new type was added.",

@@ -881,6 +881,85 @@ fn register_request_context_functions(linker: &mut Linker<WasmState>) -> Runtime
         )
         .map_err(|e| RuntimeError::wasm(format!("Failed to define _req_body_sha256_hex: {}", e)))?;
 
+    // -----------------------------------------------------------------------
+    // Uploaded files (multipart/form-data). The body is parsed once per
+    // request on first use (`WasmState::uploads`, src/multipart.rs). A part
+    // whose Content-Disposition has a `filename` parameter is a file; files
+    // are indexed from 0 in body order.
+    // -----------------------------------------------------------------------
+
+    // _req_file_count() -> i64: number of file parts; 0 when the body is not
+    // multipart/form-data or has no files; -1 when it says multipart/form-data
+    // but cannot be parsed (missing boundary, no closing delimiter, malformed
+    // headers, more than 1000 parts).
+    register_bridge_fn!(linker, "_req_file_count", |mut caller: Caller<
+        '_,
+        WasmState,
+    >|
+     -> i64 {
+        caller.data_mut().uploads().count()
+    });
+
+    // _req_file_field(index: i64) -> string: the part's `name`; "" out of range.
+    register_bridge_fn!(linker, "_req_file_field", |mut caller: Caller<
+        '_,
+        WasmState,
+    >,
+                                                    index: i64|
+     -> i32 {
+        let uploads = caller.data_mut().uploads();
+        let field = uploads.file(index).map(|f| f.name.as_str()).unwrap_or("");
+        write_string_to_caller(&mut caller, field)
+    });
+
+    // _req_file_name(index: i64) -> string: the client's file name without
+    // any directory part (`filename*` wins over `filename`); "" out of range.
+    register_bridge_fn!(linker, "_req_file_name", |mut caller: Caller<
+        '_,
+        WasmState,
+    >,
+                                                   index: i64|
+     -> i32 {
+        let uploads = caller.data_mut().uploads();
+        let name = uploads
+            .file(index)
+            .and_then(|f| f.filename.as_deref())
+            .unwrap_or("");
+        write_string_to_caller(&mut caller, name)
+    });
+
+    // _req_file_type(index: i64) -> string: the part's declared Content-Type;
+    // "" when absent or out of range.
+    register_bridge_fn!(linker, "_req_file_type", |mut caller: Caller<
+        '_,
+        WasmState,
+    >,
+                                                   index: i64|
+     -> i32 {
+        let uploads = caller.data_mut().uploads();
+        let content_type = uploads
+            .file(index)
+            .map(|f| f.content_type.as_str())
+            .unwrap_or("");
+        write_string_to_caller(&mut caller, content_type)
+    });
+
+    // _req_file_content(index: i64) -> bytes: the exact part bytes; an empty
+    // buffer out of range.
+    register_bridge_fn!(linker, "_req_file_content", |mut caller: Caller<
+        '_,
+        WasmState,
+    >,
+                                                      index: i64|
+     -> i32 {
+        let uploads = caller.data_mut().uploads();
+        let content: &[u8] = uploads
+            .file(index)
+            .map(|f| f.content.as_slice())
+            .unwrap_or(&[]);
+        host_bridge::write_bytes_to_caller(&mut caller, content)
+    });
+
     // _req_body_field - Get a field from JSON request body
     linker
         .func_wrap(
@@ -2951,6 +3030,19 @@ fn with_utf8_charset(content_type: &str) -> String {
     }
 }
 
+/// Read a `bytes` value — one i32 pointer to a `[4-byte LE length][bytes]`
+/// buffer — from the caller's linear memory. `None` when the pointer is
+/// negative, the module exports no memory, or the buffer lies outside it.
+fn read_bytes_value(caller: &mut Caller<'_, WasmState>, ptr: i32) -> Option<Vec<u8>> {
+    let base = usize::try_from(ptr).ok()?;
+    let memory = caller.get_export("memory").and_then(|e| e.into_memory())?;
+    let data = memory.data(&caller);
+    let header = data.get(base..base.checked_add(4)?)?;
+    let len = u32::from_le_bytes(header.try_into().ok()?) as usize;
+    let start = base + 4;
+    data.get(start..start.checked_add(len)?).map(<[u8]>::to_vec)
+}
+
 /// Register response manipulation functions (_res_set_header, _res_redirect)
 fn register_response_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
     // _http_respond - Send an HTTP response with status, content type, and body
@@ -2989,6 +3081,50 @@ fn register_response_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<
             },
         )
         .map_err(|e| RuntimeError::wasm(format!("Failed to define _http_respond: {}", e)))?;
+
+    // _http_respond_bytes - Send a binary HTTP response.
+    // Args: status (i64), content_type (ptr, len), body (one i32 pointer to a
+    // `bytes` value: [4-byte LE length][bytes]).
+    // The body is sent byte-for-byte (never UTF-8 decoded) and the
+    // Content-Type exactly as given (no charset added). The binary body wins
+    // over the handler's returned value. Returns 0; -1 when the body buffer
+    // lies outside linear memory (no response is set then).
+    register_bridge_fn!(linker, "_http_respond_bytes", |mut caller: Caller<
+        '_,
+        WasmState,
+    >,
+                                                        status: i64,
+                                                        content_type_ptr: i32,
+                                                        content_type_len: i32,
+                                                        body_ptr: i32|
+     -> i32 {
+        let content_type =
+            read_raw_string(&mut caller, content_type_ptr, content_type_len).unwrap_or_default();
+        let Some(body) = read_bytes_value(&mut caller, body_ptr) else {
+            error!("_http_respond_bytes: body buffer out of bounds");
+            return -1;
+        };
+        debug!(
+            "_http_respond_bytes: status={}, content_type={}, body_len={}",
+            status,
+            content_type,
+            body.len()
+        );
+
+        let state = caller.data_mut();
+        state.set_status(http_status(status));
+        if !content_type.is_empty() {
+            state
+                .pending_headers
+                .retain(|(name, _)| !name.eq_ignore_ascii_case("content-type"));
+            state.add_header("Content-Type".to_string(), content_type);
+        }
+        // `_test_http_request` captures `pending_body` as text; keep a lossy
+        // view there so in-process tests still see the payload.
+        state.pending_body = Some(String::from_utf8_lossy(&body).into_owned());
+        state.set_body_bytes(body);
+        0
+    });
 
     // _http_redirect - Send an HTTP redirect (alternative signature)
     // Args: status, url_ptr, url_len
@@ -5514,8 +5650,10 @@ fn register_test_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()> 
                 query,
                 peer_addr: None,
             });
+            state.uploads = None;
             state.pending_status = None;
             state.pending_body = None;
+            state.pending_body_bytes = None;
             state.pending_headers.clear();
             state.pending_redirect = None;
             state.auth_context = None;
@@ -5533,8 +5671,10 @@ fn register_test_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()> 
             let body = state.pending_body.clone().unwrap_or_default();
             // Clear request state
             state.request_context = None;
+            state.uploads = None;
             state.pending_status = None;
             state.pending_body = None;
+            state.pending_body_bytes = None;
             state.pending_headers.clear();
             state.auth_context = None;
 
@@ -6084,7 +6224,7 @@ fn register_email_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()>
 
 /// Register WebSocket bridge functions for LIVE endpoint handlers.
 ///
-/// These 8 functions implement the WebSocket server contract defined in
+/// These 11 functions implement the WebSocket server contract defined in
 /// `foundation/management/cross-component-prompts/websocket-server-runtime-implementation.md`.
 ///
 /// ## Parameter conventions
@@ -6291,6 +6431,57 @@ fn register_websocket_functions(linker: &mut Linker<WasmState>) -> RuntimeResult
      -> i32 {
         let msg = websocket::current_message();
         write_string_to_caller(&mut caller, &msg)
+    });
+
+    // -----------------------------------------------------------------------
+    // _ws_message_is_text — whether the current message is a text frame
+    // Signature: () -> i32 (1 text, 0 binary; 1 outside a message)
+    // -----------------------------------------------------------------------
+    register_bridge_fn!(linker, "_ws_message_is_text", |_caller: Caller<
+        '_,
+        WasmState,
+    >|
+     -> i32 {
+        i32::from(websocket::current_message_is_text())
+    });
+
+    // -----------------------------------------------------------------------
+    // _ws_message_bytes — the current message as bytes
+    // Signature: () -> bytes (one i32 pointer to [4-byte LE length][bytes]):
+    // the binary payload, or the UTF-8 bytes of a text message; empty outside
+    // a message
+    // -----------------------------------------------------------------------
+    register_bridge_fn!(linker, "_ws_message_bytes", |mut caller: Caller<
+        '_,
+        WasmState,
+    >|
+     -> i32 {
+        let bytes = websocket::current_message_bytes();
+        host_bridge::write_bytes_to_caller(&mut caller, &bytes)
+    });
+
+    // -----------------------------------------------------------------------
+    // _ws_send_bytes_to — send a binary frame to one connection
+    // Signature: (id: string, data: bytes) -> i32
+    // 0 sent, -1 unknown or closed connection (or an unreadable buffer)
+    // -----------------------------------------------------------------------
+    register_bridge_fn!(linker, "_ws_send_bytes_to", |mut caller: Caller<
+        '_,
+        WasmState,
+    >,
+                                                      id_ptr: i32,
+                                                      id_len: i32,
+                                                      data_ptr: i32|
+     -> i32 {
+        let (Some(id), Some(data)) = (
+            read_raw_string(&mut caller, id_ptr, id_len),
+            read_bytes_value(&mut caller, data_ptr),
+        ) else {
+            error!("_ws_send_bytes_to: cannot read the arguments");
+            return -1;
+        };
+        let ws_state = caller.data().ws_state.clone();
+        block_on(websocket::ws_send_bytes_to(&ws_state, &id, data))
     });
 
     // -----------------------------------------------------------------------
@@ -7762,6 +7953,7 @@ mod tests {
             "i32" => vec!["i32"],
             "i64" => vec!["i64"],
             "any" => vec!["i32"],
+            "bytes" => vec!["i32"],
             other => panic!("Unknown param type in registry: '{}'", other),
         }
     }
@@ -7777,6 +7969,7 @@ mod tests {
             "integer" => Some("i64"),
             "number" => Some("f64"),
             "any" => Some("i32"),
+            "bytes" => Some("i32"),
             other => panic!("Unknown return type in registry: '{}'", other),
         }
     }

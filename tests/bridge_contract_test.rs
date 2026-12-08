@@ -76,6 +76,8 @@ fn expand_param_type(t: &str) -> Vec<&str> {
         // "ptr" param is a single i32 pointing into linear memory — the
         // callee reads a length prefix (or other framing) from that address.
         "ptr" => vec!["i32"],
+        // "bytes" is one i32 pointer to a [4-byte LE length][bytes] buffer.
+        "bytes" => vec!["i32"],
         other => panic!("Unknown param type in registry: '{}'", other),
     }
 }
@@ -91,6 +93,7 @@ fn expand_return_type(t: &str) -> Option<&str> {
         "integer" => Some("i64"),
         "number" => Some("f64"),
         "any" => Some("i32"),
+        "bytes" => Some("i32"),
         other => panic!("Unknown return type in registry: '{}'", other),
     }
 }

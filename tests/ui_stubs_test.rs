@@ -76,7 +76,7 @@ fn load_browser_ui_entries() -> Vec<FunctionEntry> {
 fn expand_param_type(t: &str) -> Vec<&'static str> {
     match t {
         "string" => vec!["i32", "i32"],
-        "boolean" | "i32" | "ptr" | "any" => vec!["i32"],
+        "boolean" | "i32" | "ptr" | "any" | "bytes" => vec!["i32"],
         "integer" | "i64" => vec!["i64"],
         "number" => vec!["f64"],
         other => panic!("Unknown param type in function-registry.toml: '{}'", other),
@@ -86,7 +86,7 @@ fn expand_param_type(t: &str) -> Vec<&'static str> {
 fn expand_return_type(t: &str) -> Option<&'static str> {
     match t {
         "" | "void" => None,
-        "string" | "ptr" | "boolean" | "i32" | "any" => Some("i32"),
+        "string" | "ptr" | "boolean" | "i32" | "any" | "bytes" => Some("i32"),
         "integer" | "i64" => Some("i64"),
         "number" => Some("f64"),
         other => panic!("Unknown return type in function-registry.toml: '{}'", other),

@@ -84,6 +84,7 @@ pub mod error_reporting;
 pub mod jobs;
 pub mod locale;
 pub mod memory;
+pub mod multipart;
 pub mod permissions;
 pub mod rate_limit;
 pub mod router;

@@ -251,6 +251,12 @@ pub struct WasmState {
     pub pending_status: Option<u16>,
     /// Pending response body (for _http_respond)
     pub pending_body: Option<String>,
+    /// Pending binary response body (for _http_respond_bytes). When set it
+    /// wins over the handler's returned string and is sent byte-for-byte.
+    pub pending_body_bytes: Option<Vec<u8>>,
+    /// Uploaded files of the current request, parsed on first use by the
+    /// `_req_file_*` bridges and kept for the rest of the request.
+    pub uploads: Option<Arc<crate::multipart::Uploads>>,
     /// Transaction opened by `_db_begin` (see `WasmStateCore::transaction_slot`)
     pub open_transaction: Option<host_bridge::OpenTransaction>,
     /// Cached last_insert_id from the most recent INSERT in this request.
@@ -382,6 +388,9 @@ pub struct TestResponse {
 pub struct HandlerResponse {
     /// Response body
     pub body: String,
+    /// Binary response body from `_http_respond_bytes`. When set it wins
+    /// over `body` and is sent byte-for-byte, with no head-tag injection.
+    pub body_bytes: Option<Vec<u8>>,
     /// Pending Set-Cookie header
     pub set_cookie: Option<String>,
     /// Pending custom headers
@@ -610,6 +619,8 @@ impl WasmState {
             pending_redirect: None,
             pending_status: None,
             pending_body: None,
+            pending_body_bytes: None,
+            uploads: None,
             open_transaction: None,
             last_insert_id: None,
             roles_store: Arc::new(RwLock::new(RolesStore::new())),
@@ -651,6 +662,8 @@ impl WasmState {
             pending_redirect: None,
             pending_status: None,
             pending_body: None,
+            pending_body_bytes: None,
+            uploads: None,
             open_transaction: None,
             last_insert_id: None,
             roles_store: Arc::new(RwLock::new(RolesStore::new())),
@@ -702,6 +715,8 @@ impl WasmState {
             pending_redirect: None,
             pending_status: None,
             pending_body: None,
+            pending_body_bytes: None,
+            uploads: None,
             open_transaction: None,
             last_insert_id: None,
             roles_store: Arc::new(RwLock::new(RolesStore::new())),
@@ -733,6 +748,7 @@ impl WasmState {
         );
         tracing::debug!("WasmState::set_request: Path: {}", ctx.path);
         self.request_context = Some(ctx);
+        self.uploads = None;
         // Reset memory allocator for new request
         self.memory.reset();
     }
@@ -790,9 +806,42 @@ impl WasmState {
         self.pending_status = Some(status);
     }
 
-    /// Set response body
+    /// Set response body (a text body replaces an earlier binary one)
     pub fn set_body(&mut self, body: String) {
         self.pending_body = Some(body);
+        self.pending_body_bytes = None;
+    }
+
+    /// Set a binary response body, sent byte-for-byte (`_http_respond_bytes`).
+    pub fn set_body_bytes(&mut self, body: Vec<u8>) {
+        self.pending_body_bytes = Some(body);
+    }
+
+    /// Take the pending binary body (consumes it)
+    pub fn take_pending_body_bytes(&mut self) -> Option<Vec<u8>> {
+        self.pending_body_bytes.take()
+    }
+
+    /// The uploaded files of the current request: parsed from the
+    /// request's Content-Type and raw body on first call, then cached.
+    pub fn uploads(&mut self) -> Arc<crate::multipart::Uploads> {
+        if let Some(uploads) = &self.uploads {
+            return uploads.clone();
+        }
+        let uploads = Arc::new(match &self.request_context {
+            Some(ctx) => {
+                let content_type = ctx
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                    .map(|(_, v)| v.as_str());
+                let body = ctx.body_bytes.as_deref().unwrap_or(ctx.body.as_bytes());
+                crate::multipart::Uploads::from_request(content_type, body)
+            }
+            None => crate::multipart::Uploads::NotMultipart,
+        });
+        self.uploads = Some(uploads.clone());
+        uploads
     }
 
     /// Add a custom response header
@@ -1366,39 +1415,42 @@ impl WasmInstance {
 
         debug!("Calling handler with auth: {}", handler_name);
 
-        let result =
-            if let Ok(handler) = instance.get_typed_func::<(), i32>(&mut store, handler_name) {
-                reset_raised_error(&mut store, &instance);
-                let result_ptr = match handler.call(&mut store, ()) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        return Err(classify_call_failure(
-                            &mut store,
-                            &instance,
-                            handler_name,
-                            e,
-                        ));
-                    }
-                };
-
-                // When the handler signalled a redirect via `_http_redirect` /
-                // `_res_redirect`, its i32 return value is not guaranteed to be a
-                // length-prefixed UTF-8 string. The frame.ui page-render export, for
-                // instance, forwards the boxed-any value returned from `guard()`
-                // unchanged. The redirect path in `handle_request` discards the body
-                // anyway, so reading it would only risk a spurious UTF-8 trap that
-                // turns the intended 302 into a 500.
-                if store.data().pending_redirect.is_some() {
-                    String::new()
-                } else {
-                    crate::memory::read_string_from_memory(&store, &memory, result_ptr as u32)?
+        let result = if let Ok(handler) =
+            instance.get_typed_func::<(), i32>(&mut store, handler_name)
+        {
+            reset_raised_error(&mut store, &instance);
+            let result_ptr = match handler.call(&mut store, ()) {
+                Ok(p) => p,
+                Err(e) => {
+                    return Err(classify_call_failure(
+                        &mut store,
+                        &instance,
+                        handler_name,
+                        e,
+                    ));
                 }
-            } else {
-                return Err(RuntimeError::wasm(format!(
-                    "Could not find or call handler '{}'",
-                    handler_name
-                )));
             };
+
+            // When the handler signalled a redirect via `_http_redirect` /
+            // `_res_redirect`, its i32 return value is not guaranteed to be a
+            // length-prefixed UTF-8 string. The frame.ui page-render export, for
+            // instance, forwards the boxed-any value returned from `guard()`
+            // unchanged. The redirect path in `handle_request` discards the body
+            // anyway, so reading it would only risk a spurious UTF-8 trap that
+            // turns the intended 302 into a 500. A binary body from
+            // `_http_respond_bytes` replaces the returned value the same way.
+            if store.data().pending_redirect.is_some() || store.data().pending_body_bytes.is_some()
+            {
+                String::new()
+            } else {
+                crate::memory::read_string_from_memory(&store, &memory, result_ptr as u32)?
+            }
+        } else {
+            return Err(RuntimeError::wasm(format!(
+                "Could not find or call handler '{}'",
+                handler_name
+            )));
+        };
 
         // Get any pending response data
         let set_cookie = store.data_mut().take_pending_cookie();
@@ -1406,6 +1458,7 @@ impl WasmInstance {
         let redirect = store.data_mut().take_pending_redirect();
         let status = store.data_mut().take_pending_status();
         let head_links = store.data_mut().take_pending_head_links();
+        let body_bytes = store.data_mut().take_pending_body_bytes();
 
         // The response is complete: tasks the handler started run after it,
         // off the request path.
@@ -1413,6 +1466,7 @@ impl WasmInstance {
 
         Ok(HandlerResponse {
             body: result,
+            body_bytes,
             set_cookie,
             headers,
             redirect,

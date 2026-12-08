@@ -68,9 +68,23 @@ tokio::task_local! {
     /// Id of the WebSocket connection whose handler is running.
     pub static WS_CONN_ID: String;
 
-    /// Payload of the message that triggered the current `onMessage` invocation.
-    /// Empty string when called from `onConnect` or `onClose`.
-    pub static WS_MESSAGE: String;
+    /// The message that triggered the current `onMessage` invocation.
+    /// An empty text message when called from `onConnect` or `onClose`.
+    pub static WS_MESSAGE: WsMessage;
+}
+
+/// An inbound WebSocket message: a text frame or a binary frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WsMessage {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
+impl WsMessage {
+    /// The empty text message seen by `onConnect` and `onClose`.
+    pub fn empty() -> Self {
+        WsMessage::Text(String::new())
+    }
 }
 
 /// The id of the connection whose handler is running; `""` outside a LIVE
@@ -79,10 +93,34 @@ pub fn current_connection_id() -> String {
     WS_CONN_ID.try_with(|id| id.clone()).unwrap_or_default()
 }
 
-/// Retrieve the current inbound message payload from task-local storage.
-/// Returns an empty string when called outside a WebSocket `onMessage` context.
+/// `_ws_message`: the text of the current inbound message. `""` for a
+/// binary message and outside a WebSocket `onMessage` context.
 pub fn current_message() -> String {
-    WS_MESSAGE.try_with(|m| m.clone()).unwrap_or_default()
+    WS_MESSAGE
+        .try_with(|m| match m {
+            WsMessage::Text(text) => text.clone(),
+            WsMessage::Binary(_) => String::new(),
+        })
+        .unwrap_or_default()
+}
+
+/// `_ws_message_is_text`: whether the current message is a text frame;
+/// `true` outside a message.
+pub fn current_message_is_text() -> bool {
+    WS_MESSAGE
+        .try_with(|m| matches!(m, WsMessage::Text(_)))
+        .unwrap_or(true)
+}
+
+/// `_ws_message_bytes`: the binary payload of the current message, or the
+/// UTF-8 bytes of a text message; empty outside a message.
+pub fn current_message_bytes() -> Vec<u8> {
+    WS_MESSAGE
+        .try_with(|m| match m {
+            WsMessage::Text(text) => text.as_bytes().to_vec(),
+            WsMessage::Binary(bytes) => bytes.clone(),
+        })
+        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -94,6 +132,8 @@ pub fn current_message() -> String {
 pub enum WsCommand {
     /// Send a UTF-8 text frame to the client.
     Text(String),
+    /// Send a binary frame to the client.
+    Binary(Vec<u8>),
     /// Send a WebSocket Close frame with this code and reason, then stop.
     Close(u16, String),
 }
@@ -230,6 +270,12 @@ pub async fn ws_handle_connection(
                         break;
                     }
                 }
+                WsCommand::Binary(data) => {
+                    if let Err(e) = ws_sender.send(Message::Binary(data)).await {
+                        debug!("WS write error (client likely disconnected): {}", e);
+                        break;
+                    }
+                }
                 WsCommand::Close(code, reason) => {
                     let _ = ws_sender
                         .send(Message::Close(Some(CloseFrame {
@@ -250,7 +296,7 @@ pub async fn ws_handle_connection(
         &request_ctx,
         &auth_ctx,
         &client_id,
-        "",
+        WsMessage::empty(),
     )
     .await;
 
@@ -273,14 +319,32 @@ pub async fn ws_handle_connection(
                     &request_ctx,
                     &auth_ctx,
                     &client_id,
-                    &payload,
+                    WsMessage::Text(payload),
                 )
                 .await;
             }
 
-            Some(Ok(Message::Binary(_))) => {
-                // Binary frames are outside the Clean Language WebSocket contract.
-                debug!("WS client {} sent binary frame — ignored", client_id);
+            Some(Ok(Message::Binary(data))) => {
+                debug!(
+                    "WS client {} binary message: {} bytes",
+                    client_id,
+                    data.len()
+                );
+                {
+                    let mut state = ws_state.write().await;
+                    if let Some(entry) = state.connections.get_mut(&client_id) {
+                        entry.last_activity = Instant::now();
+                    }
+                }
+                call_wasm_ws_handler(
+                    &wasm,
+                    &handlers.on_message,
+                    &request_ctx,
+                    &auth_ctx,
+                    &client_id,
+                    WsMessage::Binary(data),
+                )
+                .await;
             }
 
             Some(Ok(Message::Pong(_))) => {
@@ -319,7 +383,7 @@ pub async fn ws_handle_connection(
         &request_ctx,
         &auth_ctx,
         &client_id,
-        "",
+        WsMessage::empty(),
     )
     .await;
 
@@ -340,13 +404,12 @@ async fn call_wasm_ws_handler(
     request_ctx: &RequestContext,
     auth_ctx: &Option<AuthContext>,
     client_id: &str,
-    message: &str,
+    msg: WsMessage,
 ) {
     let wasm_clone = wasm.clone();
     let req = request_ctx.clone();
     let auth = auth_ctx.clone();
     let h_name = handler_name.to_string();
-    let msg = message.to_string();
 
     let conn_id = client_id.to_string();
     let result = tokio::task::spawn_blocking(move || {
@@ -483,7 +546,7 @@ pub fn start_heartbeat_task(ws_state: SharedWsState, wasm: Arc<WasmInstance>) {
                     let wasm_clone = wasm.clone();
                     tokio::task::spawn_blocking(move || {
                         WS_CONN_ID.sync_scope(client_id, || {
-                            WS_MESSAGE.sync_scope(String::new(), || {
+                            WS_MESSAGE.sync_scope(WsMessage::empty(), || {
                                 let req = RequestContext {
                                     method: "LIVE".to_string(),
                                     path: "/".to_string(),
@@ -511,15 +574,27 @@ pub fn start_heartbeat_task(ws_state: SharedWsState, wasm: Arc<WasmInstance>) {
 /// `_ws_send_to`: send a text message to one connection. `0` sent, `-1`
 /// unknown or closed connection.
 pub async fn ws_send_to(ws_state: &SharedWsState, conn_id: &str, message: String) -> i32 {
+    ws_send_command(ws_state, conn_id, WsCommand::Text(message)).await
+}
+
+/// `_ws_send_bytes_to`: send a binary frame to one connection. `0` sent,
+/// `-1` unknown or closed connection.
+pub async fn ws_send_bytes_to(ws_state: &SharedWsState, conn_id: &str, data: Vec<u8>) -> i32 {
+    ws_send_command(ws_state, conn_id, WsCommand::Binary(data)).await
+}
+
+/// Queue a frame on one connection's writer. `0` queued, `-1` unknown or
+/// closed connection.
+async fn ws_send_command(ws_state: &SharedWsState, conn_id: &str, command: WsCommand) -> i32 {
     let state = ws_state.read().await;
     match state.connections.get(conn_id) {
-        Some(entry) if entry.sender.send(WsCommand::Text(message)).is_ok() => 0,
+        Some(entry) if entry.sender.send(command).is_ok() => 0,
         Some(_) => {
-            debug!("ws_send_to: connection {} is closed", conn_id);
+            debug!("ws_send: connection {} is closed", conn_id);
             -1
         }
         None => {
-            debug!("ws_send_to: connection {} not found", conn_id);
+            debug!("ws_send: connection {} not found", conn_id);
             -1
         }
     }
@@ -759,6 +834,81 @@ mod tests {
         assert!(rc.try_recv().is_err());
     }
 
+    /// A binary frame reaches `onMessage`: the handler sees it as bytes
+    /// (`_ws_message_is_text` = 0, `_ws_message_bytes` = payload) and echoes
+    /// it back with `_ws_send_bytes_to`; a text frame is not echoed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn binary_message_reaches_on_message_and_is_echoed_as_binary() {
+        let wat = r#"(module
+  (import "env" "_ws_conn_id" (func $id (result i32)))
+  (import "env" "_ws_message_is_text" (func $is_text (result i32)))
+  (import "env" "_ws_message_bytes" (func $bytes (result i32)))
+  (import "env" "_ws_send_bytes_to" (func $send (param i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (global $heap (export "__heap_ptr") (mut i32) (i32.const 8192))
+  (func (export "malloc") (param $n i32) (result i32)
+    (local $p i32)
+    (local.set $p (global.get $heap))
+    (global.set $heap (i32.add (global.get $heap) (local.get $n)))
+    (local.get $p))
+  (func (export "main"))
+  (func (export "on_message")
+    (local $id i32)
+    (if (i32.eqz (call $is_text))
+      (then
+        (local.set $id (call $id))
+        (drop (call $send
+          (i32.add (local.get $id) (i32.const 4))
+          (i32.load (local.get $id))
+          (call $bytes))))))
+)"#;
+        let wasm = Arc::new(
+            WasmInstance::from_bytes(
+                &wat::parse_str(wat).expect("ws module WAT"),
+                crate::router::create_shared_router(),
+            )
+            .expect("load module"),
+        );
+        wasm.initialize().expect("initialize");
+        let (id, mut rx) = connect(&wasm.ws_state).await;
+        let request = RequestContext {
+            method: "LIVE".to_string(),
+            path: "/ws".to_string(),
+            headers: Vec::new(),
+            body: String::new(),
+            body_bytes: None,
+            params: HashMap::new(),
+            query: HashMap::new(),
+            peer_addr: None,
+        };
+
+        let payload = vec![0x00, 0xFF, 0xC3, 0x28, 0x00];
+        call_wasm_ws_handler(
+            &wasm,
+            "on_message",
+            &request,
+            &None,
+            &id,
+            WsMessage::Binary(payload.clone()),
+        )
+        .await;
+        match rx.recv().await {
+            Some(WsCommand::Binary(frame)) => assert_eq!(frame, payload),
+            other => panic!("expected the binary echo, got {:?}", other),
+        }
+
+        call_wasm_ws_handler(
+            &wasm,
+            "on_message",
+            &request,
+            &None,
+            &id,
+            WsMessage::Text("hi".to_string()),
+        )
+        .await;
+        assert!(rx.try_recv().is_err());
+    }
+
     #[tokio::test]
     async fn test_register_route() {
         let state = create_shared_ws_state();
@@ -792,9 +942,59 @@ mod tests {
         assert_eq!(id, "abc");
 
         let msg = WS_MESSAGE
-            .scope("hello".to_string(), async { current_message() })
+            .scope(WsMessage::Text("hello".to_string()), async {
+                current_message()
+            })
             .await;
         assert_eq!(msg, "hello");
+    }
+
+    #[tokio::test]
+    async fn binary_message_is_seen_as_bytes_not_text() {
+        let payload = vec![0x00, 0xFF, 0xC3, 0x28, b'\n'];
+        let (text, is_text, bytes) = WS_MESSAGE
+            .scope(WsMessage::Binary(payload.clone()), async {
+                (
+                    current_message(),
+                    current_message_is_text(),
+                    current_message_bytes(),
+                )
+            })
+            .await;
+        assert_eq!(text, "");
+        assert!(!is_text);
+        assert_eq!(bytes, payload);
+
+        // A text message is text, and its bytes are its UTF-8 encoding.
+        let (is_text, bytes) = WS_MESSAGE
+            .scope(WsMessage::Text("héllo".to_string()), async {
+                (current_message_is_text(), current_message_bytes())
+            })
+            .await;
+        assert!(is_text);
+        assert_eq!(bytes, "héllo".as_bytes());
+
+        // Outside a message: text, no bytes.
+        assert!(current_message_is_text());
+        assert!(current_message_bytes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn send_bytes_to_queues_a_binary_frame_or_reports_minus_one() {
+        let state = create_shared_ws_state();
+        let (a, mut ra) = connect(&state).await;
+        let data = vec![0x00, 0xFF, 0x80, 0x00];
+        assert_eq!(ws_send_bytes_to(&state, &a, data.clone()).await, 0);
+        match ra.recv().await {
+            Some(WsCommand::Binary(b)) => assert_eq!(b, data),
+            other => panic!("expected a binary frame, got {:?}", other),
+        }
+        assert_eq!(
+            ws_send_bytes_to(&state, &new_connection_id(), vec![1]).await,
+            -1
+        );
+        drop(ra);
+        assert_eq!(ws_send_bytes_to(&state, &a, vec![2]).await, -1);
     }
 
     #[tokio::test]

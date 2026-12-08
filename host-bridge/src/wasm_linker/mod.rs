@@ -374,6 +374,9 @@ mod tests {
             // the callee reads a length prefix (or other framing) from that
             // address. This mirrors the return-type expansion.
             "ptr" => vec!["i32"],
+            // A `bytes` parameter is one i32 pointer to a [4-byte LE
+            // length][bytes] buffer.
+            "bytes" => vec!["i32"],
             other => panic!("Unknown param type in registry: '{}'", other),
         }
     }
@@ -389,6 +392,7 @@ mod tests {
             "integer" => Some("i64"),
             "number" => Some("f64"),
             "any" => Some("i32"),
+            "bytes" => Some("i32"),
             other => panic!("Unknown return type in registry: '{}'", other),
         }
     }
