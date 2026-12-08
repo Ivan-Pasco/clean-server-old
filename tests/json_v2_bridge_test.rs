@@ -231,6 +231,31 @@ fn test_json_encode_v2_string() {
     assert_eq!(h.encode(boxed), "\"hello world\"");
 }
 
+/// A `bytes` value (tag 7, decision TYP-02) has no JSON form: both encoders
+/// return the failure result 0, which the compiled code raises, instead of
+/// trapping — also when the bytes sit inside a list.
+#[test]
+fn test_json_encode_v2_bytes_fail_with_zero() {
+    let mut h = H::new();
+    let data = h.alloc_lp("\u{0}\u{1}");
+    let boxed = h.alloc_boxed(7, data, 0);
+    let out = h.encode.call(&mut h.store, boxed).expect("encode");
+    assert_eq!(out, 0);
+    let out = h
+        .encode_pretty
+        .call(&mut h.store, boxed)
+        .expect("encode_pretty");
+    assert_eq!(out, 0);
+    let arr_ptr = h.alloc(8);
+    let mut buf = [0u8; 8];
+    buf[0..4].copy_from_slice(&1i32.to_le_bytes());
+    buf[4..8].copy_from_slice(&boxed.to_le_bytes());
+    h.mem_write(arr_ptr as usize, &buf);
+    let list = h.alloc_boxed(5, arr_ptr, 0);
+    let out = h.encode.call(&mut h.store, list).expect("encode");
+    assert_eq!(out, 0);
+}
+
 #[test]
 fn test_json_encode_v2_array() {
     let mut h = H::new();

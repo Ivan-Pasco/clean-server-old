@@ -99,6 +99,12 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
         |mut caller: Caller<'_, S>, boxed_ptr: i32| -> i32 {
             let value = match read_boxed_any_recursive(&mut caller, boxed_ptr) {
                 Ok(v) => v,
+                // A value holding bytes: the failure result 0, which the
+                // compiled code raises (HOST_BRIDGE.md "Host function failures").
+                Err(e) if e == BYTES_HAVE_NO_JSON => {
+                    debug!("_json_encode_v2: {}", e);
+                    return 0;
+                }
                 Err(e) => {
                     // D5: malformed boxed-Any traps (panic → wasmtime Trap).
                     panic!("_json_encode_v2: malformed boxed-Any: {}", e);
@@ -115,6 +121,10 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
         |mut caller: Caller<'_, S>, boxed_ptr: i32| -> i32 {
             let value = match read_boxed_any_recursive(&mut caller, boxed_ptr) {
                 Ok(v) => v,
+                Err(e) if e == BYTES_HAVE_NO_JSON => {
+                    debug!("_json_encode_pretty_v2: {}", e);
+                    return 0;
+                }
                 Err(e) => {
                     panic!("_json_encode_pretty_v2: malformed boxed-Any: {}", e);
                 }
@@ -352,9 +362,15 @@ fn read_boxed_any_recursive<S: WasmStateCore>(
             }
             Ok(serde_json::Value::Object(map))
         }
+        // A `bytes` value (BOXED_ANY_ABI §2, decision TYP-02) has no JSON
+        // form: the encoders fail with the 0 result instead of trapping.
+        7 => Err(BYTES_HAVE_NO_JSON.to_string()),
         other => Err(format!("invalid boxed-Any tag {}", other)),
     }
 }
+
+/// The error of [`read_boxed_any_recursive`] for a `bytes` value.
+const BYTES_HAVE_NO_JSON: &str = "a bytes value has no JSON form";
 
 /// Materialize a `serde_json::Value` into a freshly-allocated boxed-Any tree in
 /// guest memory per BOXED_ANY_ABI §3 and return the root pointer. Container

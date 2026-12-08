@@ -5,6 +5,33 @@ All notable changes to Clean Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.143] — the bytes type (decision TYP-02)
+
+Pairs with clean-language-compiler-old 0.33.222, frame.server 3.0.0 and
+frame.storage 3.0.0. A `bytes` value is one i32 pointer to
+`[4-byte LE length][bytes]` at the bridge ABI (HOST_BRIDGE.md "Bytes values").
+
+### Added
+
+- `_http_respond_bytes(status, contentType, data)`: a binary response sent
+  byte-for-byte with the content type as given and a matching
+  Content-Length; it wins over the handler's returned value (`res.binary`).
+- Multipart uploads: `_req_file_count`, `_req_file_field`, `_req_file_name`,
+  `_req_file_type`, `_req_file_content` read the file parts of a
+  `multipart/form-data` body (parsed once per request, at most 1000 parts;
+  -1 for a body that cannot be parsed). `req.files()` / `req.file(name)`.
+- Binary WebSocket messages reach `onMessage`; `_ws_message_is_text`,
+  `_ws_message_bytes` and `_ws_send_bytes_to` (`message.bytes()`,
+  `conn.replyBytes(data)`).
+
+### Changed
+
+- `_json_encode_v2` / `_json_encode_pretty_v2` return the failure result 0
+  for a value holding bytes (box tag 7), which the compiled code raises,
+  instead of trapping (BOXED_ANY_ABI §2).
+- The CSRF check reads the `_csrf` field of a multipart body with the same
+  parser.
+
 ## [1.9.142] — lists keep their address (compiler-old #145)
 
 Pairs with clean-language-compiler-old 0.33.219, where a growing list or
