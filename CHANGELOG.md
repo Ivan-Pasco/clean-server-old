@@ -5,6 +5,46 @@ All notable changes to Clean Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.144] — locale library slice 5.6 (breaking)
+
+Convergence decisions LOC-04..LOC-22 of gaps/lib-locale.md. Pairs with
+frame.locale 2.0.0, frame.client 2.0.0, frame.ui 3.4.0 and
+clean-language-compiler-old 0.33.223. `_i18n_set_locale` returns an
+integer (i64, as the registry declares `integer`).
+
+### Changed
+
+- Detection (`_i18n_configure`, LOC-11): `detection` is `auto` or `manual`.
+  `auto` (also a program with no `locale:` block) tries the `?locale=` query
+  parameter, the `cl_locale` cookie, then `Accept-Language` in preference
+  order; every value is checked against the loaded locales (exact tag, else
+  its primary language) and a value with no catalog is skipped. The single
+  source strategies `header`, `cookie` and `query` are removed; an unknown
+  value is logged and treated as `auto`.
+- `_i18n_set_locale(string) -> integer` (LOC-13): 0 on success, 1 when no
+  catalog is loaded for the tag (exact, or its primary language) or the tag
+  is empty; nothing changes then. The startup call applies the same check.
+- `_i18n_format_date(integer, string, string) -> string` (LOC-16): the
+  timestamp is Unix milliseconds (UTC), an `i64`.
+- `_i18n_format_number`, `_i18n_format_currency`, `_i18n_format_date`
+  (LOC-17): an empty tag is a failure (null string), no longer "the active
+  locale". `_i18n_format_date` also fails for an unknown style or tag.
+- Catalogs (LOC-04/05/06): a translation file is a JSON object with
+  `"schema_version": 1` (an integer; missing, not an integer or higher than 1
+  is invalid). Every other leaf must be a string. `schema_version` is not a
+  translation key. An invalid catalog stops the program: `_i18n_configure`
+  and `_i18n_load` trap with `<file>: <problem>`.
+- `_i18n_t_count` keeps its count as a 64-bit integer end to end (LOC-22).
+- HTML pages (LOC-19): when translations are loaded the `<html>` start tag
+  gets `lang="<active tag>"` and `dir="rtl"|"ltr"` (existing `lang`/`dir`
+  are replaced). The `x-cl-locale-dir` response header is removed.
+
+### Removed
+
+- The `i18n.*` dot-alias registrations (`i18n.t`, `i18n.tc`, `i18n.locale`,
+  `i18n.setLocale`, `i18n.formatNumber`, ...) (LOC-20). The
+  canonical `_i18n_*` names, the `t`, `tc` and `locale.*` aliases and the registry alias `i18n.load` stay.
+
 ## [1.9.143] — the bytes type (decision TYP-02)
 
 Pairs with clean-language-compiler-old 0.33.222, frame.server 3.0.0 and

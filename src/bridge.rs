@@ -68,6 +68,17 @@ macro_rules! register_bridge_fn {
     }};
 }
 
+/// Register a bridge function under its canonical name only (no `ns.fn`
+/// dot alias). Used by the i18n bridges, whose spec aliases are listed
+/// explicitly in `register_dot_aliases`.
+macro_rules! register_canonical_fn {
+    ($linker:expr, $name:literal, $func:expr) => {{
+        $linker
+            .func_wrap("env", $name, $func)
+            .map_err(|e| RuntimeError::wasm(format!("Failed to define {}: {}", $name, e)))?;
+    }};
+}
+
 /// Create a linker with all host functions
 ///
 /// This registers:
@@ -3792,11 +3803,20 @@ fn register_ui_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
         // synchronous (not an async wasmtime func_wrap_async).
         let locale_state = caller.data().locale_state.clone();
         let i18n_json = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current()
-                .block_on(async { locale_state.read().await.bundle_as_json() })
+            tokio::runtime::Handle::current().block_on(async {
+                let state = locale_state.read().await;
+                state
+                    .bundle_as_json()
+                    .map(|bundle| (bundle, state.fallback_as_json()))
+            })
         });
         let rendered = match i18n_json {
-            Some(json) => inject_i18n_bundle(&with_loader, &json),
+            Some((json, fallback)) => {
+                // LOC-19: the program uses locales, so the document root
+                // carries the active locale as `lang` and `dir`.
+                let tag = active_locale(caller.data());
+                set_html_lang_dir(&inject_i18n_bundle(&with_loader, &json, &fallback), &tag)
+            }
             None => with_loader,
         };
 
@@ -4494,11 +4514,16 @@ fn inject_loader_script(html: &str) -> String {
 /// `regex` crate dependency). If no `<head>` tag is present (fragment rendering), the
 /// script tag is appended at the very end of the string.
 ///
-/// The `json` argument must already be HTML-safe (produced by `LocaleState::bundle_as_json`).
-fn inject_i18n_bundle(html: &str, json: &str) -> String {
+/// The same script also sets `window.__CLEAN_I18N_FALLBACK__` to the fallback
+/// locale tag (a JSON string), which the browser runtime uses as the
+/// fallback catalog.
+///
+/// `json` and `fallback_json` must already be HTML-safe (produced by
+/// `LocaleState::bundle_as_json` and `LocaleState::fallback_as_json`).
+fn inject_i18n_bundle(html: &str, json: &str, fallback_json: &str) -> String {
     let script = format!(
-        r#"<script id="cl-i18n-bundle">window.__CLEAN_I18N__ = {};</script>"#,
-        json
+        r#"<script id="cl-i18n-bundle">window.__CLEAN_I18N__ = {};window.__CLEAN_I18N_FALLBACK__ = {};</script>"#,
+        json, fallback_json
     );
 
     // Find `<head` in a case-insensitive manner by scanning the lowercased copy, then
@@ -4525,6 +4550,106 @@ fn inject_i18n_bundle(html: &str, json: &str) -> String {
             out
         }
     }
+}
+
+/// Write `lang="<tag>"` and `dir="rtl"|"ltr"` on the document's `<html ...>`
+/// start tag, replacing any `lang`/`dir` attributes already there. A page
+/// without an `<html` start tag (a fragment) is returned unchanged.
+fn set_html_lang_dir(html: &str, tag: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut search_from = 0;
+    let start = loop {
+        let Some(rel) = lower[search_from..].find("<html") else {
+            return html.to_string();
+        };
+        let at = search_from + rel;
+        match lower.as_bytes().get(at + 5) {
+            Some(b) if b.is_ascii_whitespace() || *b == b'>' || *b == b'/' => break at,
+            _ => search_from = at + 5,
+        }
+    };
+    let bytes = html.as_bytes();
+    let mut i = start + 5;
+    let mut kept = String::new();
+    let mut self_closing = false;
+    let end = loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            // Unterminated start tag: leave the page alone.
+            return html.to_string();
+        }
+        if bytes[i] == b'>' {
+            break i;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'>') {
+            self_closing = true;
+            break i;
+        }
+        let attr_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'=' | b'>' | b'/')
+        {
+            i += 1;
+        }
+        if i == attr_start {
+            // A stray `/` or `=`: copy it and move on.
+            kept.push(bytes[i] as char);
+            i += 1;
+            continue;
+        }
+        let name = &html[attr_start..i];
+        let mut j = i;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if bytes.get(j) == Some(&b'=') {
+            j += 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            match bytes.get(j) {
+                Some(&q) if q == b'"' || q == b'\'' => {
+                    j += 1;
+                    while j < bytes.len() && bytes[j] != q {
+                        j += 1;
+                    }
+                    j = (j + 1).min(bytes.len());
+                }
+                _ => {
+                    while j < bytes.len() && !bytes[j].is_ascii_whitespace() && bytes[j] != b'>' {
+                        j += 1;
+                    }
+                }
+            }
+            i = j;
+        }
+        if !(name.eq_ignore_ascii_case("lang") || name.eq_ignore_ascii_case("dir")) {
+            kept.push(' ');
+            kept.push_str(&html[attr_start..i]);
+        }
+    };
+    let dir = if crate::locale::is_rtl(tag) {
+        "rtl"
+    } else {
+        "ltr"
+    };
+    let escaped = tag
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let mut out = String::with_capacity(html.len() + 32);
+    out.push_str(&html[..start + 5]);
+    out.push_str(&kept);
+    out.push_str(&format!(" lang=\"{}\" dir=\"{}\"", escaped, dir));
+    if self_closing {
+        out.push(' ');
+    }
+    out.push_str(&html[end..]);
+    out
 }
 
 /// Extract attribute value from an HTML tag string, e.g. `client="on"` → `Some("on")`.
@@ -7003,25 +7128,22 @@ fn active_locale(state: &WasmState) -> String {
         .unwrap_or_else(|| locale_state.default_locale.clone())
 }
 
-/// The locale a request asks for. `detection = "header"` reads
-/// `Accept-Language`, `"cookie"` the `cl_locale` cookie, `"query"` the
-/// `?locale=` parameter, and `"manual"` nothing (only `locale.set` selects a
-/// locale). A module that never configured a strategy (no `locale:` block)
-/// checks the query parameter, then the cookie, then the header. Query and
-/// cookie values are taken as given; `Accept-Language` entries are matched
-/// (in preference order) against the locales whose translations are loaded.
+/// The locale a request asks for. With `detection = "auto"` (also the
+/// behavior of a module with no `locale:` block) the sources are tried in
+/// order: the `?locale=` query parameter, the `cl_locale` cookie, then the
+/// `Accept-Language` entries in preference order. Every source's value is
+/// checked against the loaded locales (exact tag, else its primary
+/// language); a value with no loaded catalog is skipped and the next source
+/// is tried. `"manual"` reads nothing: only `locale.set` selects a locale.
 fn requested_locale(
     req: &crate::wasm::RequestContext,
     locale_state: &crate::locale::LocaleState,
 ) -> Option<String> {
     use crate::locale::Detection;
     match locale_state.detection {
-        Some(Detection::Header) => header_locale(req, locale_state),
-        Some(Detection::Cookie) => cookie_locale(req),
-        Some(Detection::Query) => query_locale(req),
         Some(Detection::Manual) => None,
-        None => query_locale(req)
-            .or_else(|| cookie_locale(req))
+        Some(Detection::Auto) | None => query_locale(req, locale_state)
+            .or_else(|| cookie_locale(req, locale_state))
             .or_else(|| header_locale(req, locale_state)),
     }
 }
@@ -7034,20 +7156,24 @@ fn request_header<'a>(req: &'a crate::wasm::RequestContext, name: &str) -> Optio
         .map(|(_, v)| v.as_str())
 }
 
-/// The `?locale=` query parameter, when not blank.
-fn query_locale(req: &crate::wasm::RequestContext) -> Option<String> {
+/// The `?locale=` query parameter, when it names a loaded locale.
+fn query_locale(
+    req: &crate::wasm::RequestContext,
+    locale_state: &crate::locale::LocaleState,
+) -> Option<String> {
     req.query
         .get("locale")
-        .map(|v| v.trim())
-        .filter(|v| !v.is_empty())
-        .map(str::to_string)
+        .and_then(|v| locale_state.resolve_loaded(v.trim()))
 }
 
-/// The `cl_locale` cookie, when not empty.
-fn cookie_locale(req: &crate::wasm::RequestContext) -> Option<String> {
+/// The `cl_locale` cookie, when it names a loaded locale.
+fn cookie_locale(
+    req: &crate::wasm::RequestContext,
+    locale_state: &crate::locale::LocaleState,
+) -> Option<String> {
     request_header(req, "cookie")
         .and_then(|h| parse_cookies(h).remove("cl_locale"))
-        .filter(|v| !v.is_empty())
+        .and_then(|v| locale_state.resolve_loaded(v.trim()))
 }
 
 /// The most preferred `Accept-Language` entry whose locale (or primary
@@ -7070,24 +7196,17 @@ fn header_locale(
         })
         .collect();
     ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    ranked.into_iter().find_map(|(_, tag)| {
-        if locale_state.translations.contains_key(tag) {
-            return Some(tag.to_string());
-        }
-        let primary = tag.split('-').next().unwrap_or(tag);
-        locale_state
-            .translations
-            .contains_key(primary)
-            .then(|| primary.to_string())
-    })
+    ranked
+        .into_iter()
+        .find_map(|(_, tag)| locale_state.resolve_loaded(tag))
 }
 
 /// Register i18n / locale bridge functions (9 functions, frame.locale contract).
 ///
 /// All 7 "all-host" functions are registered plus `_i18n_load` and
-/// `_i18n_configure` (server-only).
-/// `register_bridge_fn!` automatically creates the `i18n.*` dot-notation aliases.
-/// Additional spec-defined aliases (`t`, `tc`, `locale.*`) are added in `register_dot_aliases`.
+/// `_i18n_configure` (server-only), under their canonical `_i18n_*` names
+/// only (no `i18n.*` aliases, LOC-20). The spec-defined aliases (`t`, `tc`,
+/// `locale.*`) are added in `register_dot_aliases`.
 ///
 /// Translation data is stored in `WasmState.locale_state` (a `SharedLocaleState`).
 /// The active locale for each request is `WasmState.active_locale` (each request
@@ -7110,51 +7229,53 @@ fn register_locale_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()
              locale_ptr: i32,
              locale_len: i32,
              path_ptr: i32,
-             path_len: i32| {
+             path_len: i32|
+             -> Result<(), wasmtime::Error> {
                 let locale_tag = match read_raw_string(&mut caller, locale_ptr, locale_len) {
                     Some(s) if !s.is_empty() => s,
                     _ => {
                         error!("_i18n_load: failed to read locale tag");
-                        return;
+                        return Ok(());
                     }
                 };
                 let file_path = match read_raw_string(&mut caller, path_ptr, path_len) {
                     Some(s) if !s.is_empty() => s,
                     _ => {
                         error!("_i18n_load: failed to read file path");
-                        return;
+                        return Ok(());
                     }
                 };
 
                 let cwd = std::env::current_dir().unwrap_or_default();
                 let abs_path = cwd.join(&file_path);
-                let json_str = match std::fs::read_to_string(&abs_path) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        error!("_i18n_load: cannot read '{}': {}", abs_path.display(), e);
-                        return;
-                    }
-                };
+                let json_str = std::fs::read_to_string(&abs_path).map_err(|e| {
+                    wasmtime::Error::msg(format!(
+                        "{}: cannot read the file: {}",
+                        abs_path.display(),
+                        e
+                    ))
+                })?;
 
                 let locale_state = caller.data().locale_state.clone();
                 tokio::task::block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(async {
                         let mut state = locale_state.write().await;
-                        if let Err(e) = state.load_json(&locale_tag, &json_str) {
-                            error!("{}", e);
-                        } else {
-                            info!(
-                                "_i18n_load: loaded {} translations for locale '{}'",
-                                state.translations.get(&locale_tag).map_or(0, |m| m.len()),
-                                locale_tag
-                            );
-                        }
+                        // An invalid catalog stops the program (LOC-05/06).
+                        state.load_json(&locale_tag, &json_str).map_err(|e| {
+                            wasmtime::Error::msg(format!("{}: {}", abs_path.display(), e))
+                        })?;
+                        info!(
+                            "_i18n_load: loaded {} translations for locale '{}'",
+                            state.translations.get(&locale_tag).map_or(0, |m| m.len()),
+                            locale_tag
+                        );
+                        Ok(())
                     })
-                });
+                })
             },
         )
         .map_err(|e| RuntimeError::wasm(format!("Failed to define _i18n_load: {}", e)))?;
-    // _i18n_load has no dot alias (internal function per spec).
+    // _i18n_load keeps its one registry alias `i18n.load` (see register_dot_aliases).
 
     // -----------------------------------------------------------------------
     // _i18n_configure — apply a `locale:` block
@@ -7176,13 +7297,14 @@ fn register_locale_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()
              detection_ptr: i32,
              detection_len: i32,
              path_ptr: i32,
-             path_len: i32| {
+             path_len: i32|
+             -> Result<(), wasmtime::Error> {
                 let default_locale = match read_raw_string(&mut caller, default_ptr, default_len)
                 {
                     Some(s) if !s.is_empty() => s,
                     _ => {
                         error!("_i18n_configure: failed to read the default locale");
-                        return;
+                        return Ok(());
                     }
                 };
                 let fallback_locale =
@@ -7193,17 +7315,17 @@ fn register_locale_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()
                     Some(d) => d,
                     None => {
                         error!(
-                            "_i18n_configure: unknown detection '{}' (expected header, cookie, query or manual); using header",
+                            "_i18n_configure: unknown detection '{}' (expected auto or manual); using auto",
                             detection_text
                         );
-                        locale::Detection::Header
+                        locale::Detection::Auto
                     }
                 };
                 let dir = match read_raw_string(&mut caller, path_ptr, path_len) {
                     Some(s) if !s.is_empty() => s,
                     _ => {
                         error!("_i18n_configure: failed to read the translations path");
-                        return;
+                        return Ok(());
                     }
                 };
                 let abs_dir = std::env::current_dir().unwrap_or_default().join(&dir);
@@ -7222,10 +7344,9 @@ fn register_locale_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()
                                 state.fallback_locale,
                                 detection
                             ),
+                            // An invalid catalog stops the program (LOC-05/06).
                             Err(errors) => {
-                                for e in errors {
-                                    error!("{}", e);
-                                }
+                                return Err(wasmtime::Error::msg(errors.join("; ")));
                             }
                         }
                         if !state.translations.contains_key(&default_locale) {
@@ -7235,55 +7356,70 @@ fn register_locale_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()
                                 abs_dir.display()
                             );
                         }
+                        Ok(())
                     })
-                });
+                })
             },
         )
         .map_err(|e| RuntimeError::wasm(format!("Failed to define _i18n_configure: {}", e)))?;
 
     // -----------------------------------------------------------------------
     // _i18n_set_locale — set the active locale for the current request
-    // Signature: (locale_ptr, locale_len) -> void
+    // Signature: (locale_ptr, locale_len) -> i64 (an integer, as the registry declares it)
+    // Returns 0 on success, 1 when no catalog is loaded for the tag (exact,
+    // or its primary language) or the tag is empty; nothing changes then
+    // (LOC-13).
     // -----------------------------------------------------------------------
-    register_bridge_fn!(
-        linker,
-        "_i18n_set_locale",
-        |mut caller: Caller<'_, WasmState>, locale_ptr: i32, locale_len: i32| {
-            let locale_tag = match read_raw_string(&mut caller, locale_ptr, locale_len) {
-                Some(s) if !s.is_empty() => s,
-                _ => {
-                    error!("_i18n_set_locale: failed to read locale");
-                    return;
-                }
-            };
-            if caller.data().initializing {
-                // At startup (frame.locale emits `_i18n_set_locale(default)`
-                // into the entry point) the call sets the module's default.
-                let locale_state = caller.data().locale_state.clone();
-                tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(async {
-                        locale_state.write().await.set_default_locale(&locale_tag);
-                    })
-                });
+    register_canonical_fn!(linker, "_i18n_set_locale", |mut caller: Caller<
+        '_,
+        WasmState,
+    >,
+                                                        locale_ptr: i32,
+                                                        locale_len: i32|
+     -> i64 {
+        let locale_tag = match read_raw_string(&mut caller, locale_ptr, locale_len) {
+            Some(s) if !s.is_empty() => s,
+            _ => {
+                error!("_i18n_set_locale: empty or unreadable locale tag");
+                return 1;
             }
-            caller.data_mut().active_locale = Some(locale_tag.clone());
-            let is_rtl = locale::is_rtl(&locale_tag);
-            if is_rtl {
-                // Server-side RTL: schedule data-locale-dir="rtl" header for the renderer.
-                caller
-                    .data_mut()
-                    .pending_headers
-                    .push(("x-cl-locale-dir".to_string(), "rtl".to_string()));
-            }
-            debug!("_i18n_set_locale: locale='{}' rtl={}", locale_tag, is_rtl);
+        };
+        let locale_state = caller.data().locale_state.clone();
+        let loaded = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                locale_state
+                    .read()
+                    .await
+                    .resolve_loaded(&locale_tag)
+                    .is_some()
+            })
+        });
+        if !loaded {
+            debug!(
+                "_i18n_set_locale: no catalog is loaded for '{}'",
+                locale_tag
+            );
+            return 1;
         }
-    );
+        if caller.data().initializing {
+            // At startup (frame.locale emits `_i18n_set_locale(default)`
+            // into the entry point) the call sets the module's default.
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(async {
+                    locale_state.write().await.set_default_locale(&locale_tag);
+                })
+            });
+        }
+        debug!("_i18n_set_locale: locale='{}'", locale_tag);
+        caller.data_mut().active_locale = Some(locale_tag);
+        0
+    });
 
     // -----------------------------------------------------------------------
     // _i18n_locale — get the currently active locale
     // Signature: () -> i32 (LP string)
     // -----------------------------------------------------------------------
-    register_bridge_fn!(linker, "_i18n_locale", |mut caller: Caller<
+    register_canonical_fn!(linker, "_i18n_locale", |mut caller: Caller<
         '_,
         WasmState,
     >|
@@ -7296,11 +7432,11 @@ fn register_locale_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()
     // _i18n_t — translate a key with optional {placeholder} substitution
     // Signature: (key_ptr, key_len, params_ptr, params_len) -> i32 (LP string)
     // -----------------------------------------------------------------------
-    register_bridge_fn!(linker, "_i18n_t", |mut caller: Caller<'_, WasmState>,
-                                            key_ptr: i32,
-                                            key_len: i32,
-                                            params_ptr: i32,
-                                            params_len: i32|
+    register_canonical_fn!(linker, "_i18n_t", |mut caller: Caller<'_, WasmState>,
+                                               key_ptr: i32,
+                                               key_len: i32,
+                                               params_ptr: i32,
+                                               params_len: i32|
      -> i32 {
         let key = match read_raw_string(&mut caller, key_ptr, key_len) {
             Some(s) => s,
@@ -7327,15 +7463,15 @@ fn register_locale_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()
     // Signature: (key_ptr: i32, key_len: i32, count: i64, params_ptr: i32, params_len: i32) -> i32
     // (count is i64 per function-registry.toml.)
     // -----------------------------------------------------------------------
-    register_bridge_fn!(linker, "_i18n_t_count", |mut caller: Caller<
+    register_canonical_fn!(linker, "_i18n_t_count", |mut caller: Caller<
         '_,
         WasmState,
     >,
-                                                  key_ptr: i32,
-                                                  key_len: i32,
-                                                  count: i64,
-                                                  params_ptr: i32,
-                                                  params_len: i32|
+                                                     key_ptr: i32,
+                                                     key_len: i32,
+                                                     count: i64,
+                                                     params_ptr: i32,
+                                                     params_len: i32|
      -> i32 {
         let key = match read_raw_string(&mut caller, key_ptr, key_len) {
             Some(s) => s,
@@ -7351,7 +7487,7 @@ fn register_locale_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()
         let result = tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
                 let state = caller.data().locale_state.read().await;
-                state.translate_count(&key, count as i32, &locale, &params)
+                state.translate_count(&key, count, &locale, &params)
             })
         });
         write_string_to_caller(&mut caller, &result)
@@ -7361,25 +7497,26 @@ fn register_locale_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()
     // _i18n_format_number — format a number with locale-specific separators
     // Signature: (value: f64, locale_ptr, locale_len, options_ptr, options_len) -> i32
     // -----------------------------------------------------------------------
-    register_bridge_fn!(linker, "_i18n_format_number", |mut caller: Caller<
+    register_canonical_fn!(linker, "_i18n_format_number", |mut caller: Caller<
         '_,
         WasmState,
     >,
-                                                        value: f64,
-                                                        locale_ptr: i32,
-                                                        locale_len: i32,
-                                                        options_ptr: i32,
-                                                        options_len: i32|
+                                                           value: f64,
+                                                           locale_ptr: i32,
+                                                           locale_len: i32,
+                                                           options_ptr: i32,
+                                                           options_len: i32|
      -> i32 {
         let locale_arg = read_raw_string(&mut caller, locale_ptr, locale_len).unwrap_or_default();
         let options = read_raw_string(&mut caller, options_ptr, options_len)
             .unwrap_or_else(|| "{}".to_string());
 
-        let effective_locale = if locale_arg.is_empty() {
-            active_locale(caller.data())
-        } else {
-            locale_arg
-        };
+        // LOC-17: the tag is always explicit; an empty tag is a failure.
+        if locale_arg.is_empty() {
+            error!("_i18n_format_number: the locale tag is empty");
+            return HOST_FAILURE;
+        }
+        let effective_locale = locale_arg;
 
         // An unknown locale or a bad option is a failure (LOC-14): the null
         // string pointer, as for every host function that fails.
@@ -7396,15 +7533,15 @@ fn register_locale_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()
     // _i18n_format_currency — format a monetary amount
     // Signature: (value: f64, currency_ptr, currency_len, locale_ptr, locale_len) -> i32
     // -----------------------------------------------------------------------
-    register_bridge_fn!(linker, "_i18n_format_currency", |mut caller: Caller<
+    register_canonical_fn!(linker, "_i18n_format_currency", |mut caller: Caller<
         '_,
         WasmState,
     >,
-                                                          value: f64,
-                                                          currency_ptr: i32,
-                                                          currency_len: i32,
-                                                          locale_ptr: i32,
-                                                          locale_len: i32|
+                                                             value: f64,
+                                                             currency_ptr: i32,
+                                                             currency_len: i32,
+                                                             locale_ptr: i32,
+                                                             locale_len: i32|
      -> i32 {
         let currency = match read_raw_string(&mut caller, currency_ptr, currency_len) {
             Some(s) if !s.is_empty() => s,
@@ -7415,11 +7552,11 @@ fn register_locale_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()
         };
         let locale_arg = read_raw_string(&mut caller, locale_ptr, locale_len).unwrap_or_default();
 
-        let effective_locale = if locale_arg.is_empty() {
-            active_locale(caller.data())
-        } else {
-            locale_arg
-        };
+        if locale_arg.is_empty() {
+            error!("_i18n_format_currency: the locale tag is empty");
+            return HOST_FAILURE;
+        }
+        let effective_locale = locale_arg;
 
         // An unknown currency code or locale is a failure (LOC-15).
         match locale::format_currency_checked(value, &currency, &effective_locale) {
@@ -7432,33 +7569,34 @@ fn register_locale_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()
     });
 
     // -----------------------------------------------------------------------
-    // _i18n_format_date — format a Unix timestamp (seconds) as a locale-aware date string
-    // Signature: (timestamp: f64, style_ptr, style_len, locale_ptr, locale_len) -> i32
-    // `timestamp` is Unix seconds (f64), per function-registry.toml —
-    // the platform measures time in seconds, like `_time_now`.
+    // _i18n_format_date — format a Unix timestamp as a locale-aware date string
+    // Signature: (timestamp: i64, style_ptr, style_len, locale_ptr, locale_len) -> i32
+    // `timestamp` is Unix MILLISECONDS (UTC, `integer`, LOC-16). An unknown
+    // style, an unknown tag or an empty tag is a failure (LOC-17).
     // -----------------------------------------------------------------------
-    register_bridge_fn!(linker, "_i18n_format_date", |mut caller: Caller<
+    register_canonical_fn!(linker, "_i18n_format_date", |mut caller: Caller<
         '_,
         WasmState,
     >,
-                                                      timestamp: f64,
-                                                      style_ptr: i32,
-                                                      style_len: i32,
-                                                      locale_ptr: i32,
-                                                      locale_len: i32|
+                                                         timestamp: i64,
+                                                         style_ptr: i32,
+                                                         style_len: i32,
+                                                         locale_ptr: i32,
+                                                         locale_len: i32|
      -> i32 {
-        let style = read_raw_string(&mut caller, style_ptr, style_len)
-            .unwrap_or_else(|| "medium".to_string());
+        let style = read_raw_string(&mut caller, style_ptr, style_len).unwrap_or_default();
         let locale_arg = read_raw_string(&mut caller, locale_ptr, locale_len).unwrap_or_default();
-
-        let effective_locale = if locale_arg.is_empty() {
-            active_locale(caller.data())
-        } else {
-            locale_arg
-        };
-
-        let result = locale::format_date(timestamp, &style, &effective_locale);
-        write_string_to_caller(&mut caller, &result)
+        if locale_arg.is_empty() {
+            error!("_i18n_format_date: the locale tag is empty");
+            return HOST_FAILURE;
+        }
+        match locale::format_date_checked(timestamp, &style, &locale_arg) {
+            Ok(result) => write_string_to_caller(&mut caller, &result),
+            Err(e) => {
+                error!("_i18n_format_date: {}", e);
+                HOST_FAILURE
+            }
+        }
     });
 
     Ok(())
@@ -7567,18 +7705,10 @@ fn register_dot_aliases(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
         // match the spec (job.retry_after, job.fail, job.succeed, schedule.cancel) —
         // no manual entry needed; register_bridge_fn! handles them.
         // _job_register and _schedule_cron have no dot alias per spec (setup-only).
-        // i18n / locale aliases. register_bridge_fn! macro auto-derives the
-        // snake-cased dot form (e.g. i18n.t_count, i18n.set_locale). The registry
-        // additionally declares camelCase / shortened aliases — registered below.
-        // Bare aliases:
+        // i18n / locale aliases (LOC-20: no `i18n.*` aliases; the i18n bridges
+        // are registered under their canonical names only). Bare aliases:
         ("_i18n_t", "t"),
         ("_i18n_t_count", "tc"),
-        // Registry-declared camelCase forms (not derivable from snake_case):
-        ("_i18n_t_count", "i18n.tc"),
-        ("_i18n_set_locale", "i18n.setLocale"),
-        ("_i18n_format_number", "i18n.formatNumber"),
-        ("_i18n_format_currency", "i18n.formatCurrency"),
-        ("_i18n_format_date", "i18n.formatDate"),
         // locale.* aliases per registry:
         ("_i18n_locale", "locale.current"),
         ("_i18n_locale", "locale.get"),
@@ -7586,7 +7716,8 @@ fn register_dot_aliases(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
         ("_i18n_format_number", "locale.formatNumber"),
         ("_i18n_format_currency", "locale.formatCurrency"),
         ("_i18n_format_date", "locale.formatDate"),
-        // _i18n_load is registered with bare func_wrap; add its dot alias manually.
+        // _i18n_load has no auto alias (bare func_wrap); the registry declares
+        // `i18n.load` for it, so the one dot name of the i18n bridges stays.
         ("_i18n_load", "i18n.load"),
     ];
 
@@ -7811,6 +7942,55 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn i18n_bundle_script_carries_the_fallback_tag() {
+        let page = "<html><head><title>t</title></head><body></body></html>";
+        let out = inject_i18n_bundle(page, r#"{"en":{"a":"A"}}"#, r#""fr""#);
+        assert!(
+            out.contains(
+                r#"<head><script id="cl-i18n-bundle">window.__CLEAN_I18N__ = {"en":{"a":"A"}};window.__CLEAN_I18N_FALLBACK__ = "fr";</script><title>"#
+            ),
+            "{out}"
+        );
+        // A fragment gets the script appended.
+        let frag = inject_i18n_bundle("<p>x</p>", "{}", r#""en""#);
+        assert!(
+            frag.ends_with(r#"window.__CLEAN_I18N_FALLBACK__ = "en";</script>"#),
+            "{frag}"
+        );
+    }
+
+    #[test]
+    fn html_root_gets_lang_and_dir() {
+        let page = "<!DOCTYPE html><html><head></head><body></body></html>";
+        assert_eq!(
+            set_html_lang_dir(page, "en"),
+            "<!DOCTYPE html><html lang=\"en\" dir=\"ltr\"><head></head><body></body></html>"
+        );
+        assert!(set_html_lang_dir(page, "ar-SA").contains("<html lang=\"ar-SA\" dir=\"rtl\">"));
+        // Existing lang/dir (any case, any quoting) are replaced; other attributes stay.
+        let existing =
+            "<HTML class='a b' LANG=en dir = \"rtl\" data-x=\"1>2\"><body></body></HTML>";
+        assert_eq!(
+            set_html_lang_dir(existing, "fr"),
+            "<HTML class='a b' data-x=\"1>2\" lang=\"fr\" dir=\"ltr\"><body></body></HTML>"
+        );
+        assert_eq!(
+            set_html_lang_dir("<html\n  lang=\"en\">x", "he"),
+            "<html lang=\"he\" dir=\"rtl\">x"
+        );
+        // Fragments and look-alike tags are left alone.
+        assert_eq!(set_html_lang_dir("<div>x</div>", "ar"), "<div>x</div>");
+        assert_eq!(
+            set_html_lang_dir("<htmlx lang=\"en\"></htmlx>", "ar"),
+            "<htmlx lang=\"en\"></htmlx>"
+        );
+        assert_eq!(
+            set_html_lang_dir("<html lang=\"en", "ar"),
+            "<html lang=\"en"
+        );
     }
 
     #[test]

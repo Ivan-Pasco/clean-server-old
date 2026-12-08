@@ -25,7 +25,7 @@ fn instantiate(wat: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// Integer stubs (frame.client `_api_*`, `_live_*`, console `_assert`,
+/// Integer stubs (frame.client `_api_*`, `_live_*`, `_stream_*`, console `_assert`,
 /// frame.canvas `_canvas_*`, frame.ui `_ui_*`) accept i64 arguments and
 /// return an i64; `print_integer` prints the exact 64-bit value.
 #[test]
@@ -33,8 +33,10 @@ fn integer_bridges_take_and_return_i64() {
     let wat = format!(
         r#"(module
           (import "env" "print_integer" (func $print_integer (param i64)))
-          (import "env" "_api_timeout" (func $api_timeout (param i64) (result i64)))
-          (import "env" "_live_send" (func $live_send (param i64 i32 i32) (result i64)))
+          ;; Updated: convergence decision client slice 5.6 — `_api_timeout` is gone;
+          ;; `_live_reconnect(url, integer)` carries the i64 argument
+          (import "env" "_live_reconnect" (func $api_timeout (param i32 i32 i64) (result i64)))
+          (import "env" "_live_send" (func $live_send (param i32 i32 i32 i32) (result i64)))
           (import "env" "_assert" (func $assert (param i64 i32 i32) (result i64)))
           (import "env" "_canvas_set_fps" (func $set_fps (param i64 i64) (result i64)))
           (import "env" "_ui_set_slot" (func $set_slot (param i32 i32 i32 i32) (result i64)))
@@ -49,9 +51,9 @@ fn integer_bridges_take_and_return_i64() {
             (call $line)
             (call $print_integer (i64.const -9223372036854775808))
             (call $line)
-            (call $print_integer (call $api_timeout (i64.const {big})))
+            (call $print_integer (call $api_timeout (i32.const 16) (i32.const 0) (i64.const {big})))
             (call $line)
-            (call $print_integer (call $live_send (i64.const {big}) (i32.const 16) (i32.const 0)))
+            (call $print_integer (call $live_send (i32.const 16) (i32.const 0) (i32.const 16) (i32.const 0)))
             (call $line)
             (call $print_integer (call $assert (i64.const {big}) (i32.const 16) (i32.const 0)))
             (call $line)
@@ -84,7 +86,7 @@ fn integer_bridges_take_and_return_i64() {
 #[test]
 fn integer_bridge_with_i32_signature_does_not_link() {
     for import in [
-        r#"(import "env" "_api_timeout" (func (param i32) (result i32)))"#,
+        r#"(import "env" "_live_reconnect" (func (param i32 i32 i32) (result i32)))"#,
         r#"(import "env" "_canvas_set_fps" (func (param i32 i32) (result i32)))"#,
         r#"(import "env" "_log_info" (func (param i32 i32) (result i32)))"#,
     ] {
@@ -100,7 +102,7 @@ fn integer_bridge_with_i32_signature_does_not_link() {
     // The i64 form of the same imports links.
     instantiate(
         r#"(module
-          (import "env" "_api_timeout" (func (param i64) (result i64)))
+          (import "env" "_live_reconnect" (func (param i32 i32 i64) (result i64)))
           (import "env" "_canvas_set_fps" (func (param i64 i64) (result i64)))
           (import "env" "_log_info" (func (param i32 i32) (result i64))))"#,
     )

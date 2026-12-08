@@ -33,26 +33,23 @@ pub fn is_rtl(locale: &str) -> bool {
 // Locale detection
 // ---------------------------------------------------------------------------
 
-/// Where a request's locale comes from (frame.locale `locale: detection`).
+/// How a request's locale is chosen (frame.locale `locale: detection`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Detection {
-    /// The `Accept-Language` request header, matched against the loaded locales.
-    Header,
-    /// The `cl_locale` cookie.
-    Cookie,
-    /// The `?locale=` query parameter.
-    Query,
-    /// Only `locale.set()` changes the locale.
+    /// The fixed chain: `?locale=` query parameter, then the `cl_locale`
+    /// cookie, then `Accept-Language` (preference order), then the default.
+    /// Every source is checked against the loaded locales; a value with no
+    /// loaded catalog is skipped.
+    Auto,
+    /// No detection: only `locale.set()` changes the locale.
     Manual,
 }
 
 impl Detection {
-    /// Parse a `detection` value: `header`, `cookie`, `query` or `manual`.
+    /// Parse a `detection` value: `auto` or `manual`.
     pub fn parse(value: &str) -> Option<Self> {
         match value {
-            "header" => Some(Self::Header),
-            "cookie" => Some(Self::Cookie),
-            "query" => Some(Self::Query),
+            "auto" => Some(Self::Auto),
             "manual" => Some(Self::Manual),
             _ => None,
         }
@@ -74,9 +71,8 @@ pub struct LocaleState {
     pub translations: HashMap<String, HashMap<String, String>>,
     /// Locales in the order their translations were first loaded.
     load_order: Vec<String>,
-    /// The detection strategy set by `_i18n_configure`. `None` (a module
-    /// that never configured one) checks the `?locale=` query parameter,
-    /// then the `cl_locale` cookie, then `Accept-Language`.
+    /// The detection set by `_i18n_configure`. `None` (a module that never
+    /// configured one) behaves as `Detection::Auto`.
     pub detection: Option<Detection>,
     /// `_i18n_configure` named the fallback locale explicitly.
     fallback_configured: bool,
@@ -116,7 +112,7 @@ impl LocaleState {
     pub fn load_dir(&mut self, dir: &std::path::Path) -> Result<Vec<String>, Vec<String>> {
         let entries = std::fs::read_dir(dir).map_err(|e| {
             vec![format!(
-                "_i18n_configure: cannot read translations folder '{}': {}",
+                "{}: cannot read the translations folder: {}",
                 dir.display(),
                 e
             )]
@@ -141,13 +137,9 @@ impl LocaleState {
             match std::fs::read_to_string(&path) {
                 Ok(json) => match self.load_json(&tag, &json) {
                     Ok(()) => loaded.push(tag),
-                    Err(e) => errors.push(e),
+                    Err(e) => errors.push(format!("{}: {}", path.display(), e)),
                 },
-                Err(e) => errors.push(format!(
-                    "_i18n_configure: cannot read '{}': {}",
-                    path.display(),
-                    e
-                )),
+                Err(e) => errors.push(format!("{}: cannot read the file: {}", path.display(), e)),
             }
         }
         if errors.is_empty() {
@@ -177,20 +169,35 @@ impl LocaleState {
             .unwrap_or_else(|| locale.to_string());
     }
 
-    /// Load (or replace) the translation map for `locale` from a JSON string.
+    /// Load (or replace) the translation map for `locale` from a catalog.
     ///
-    /// Nested objects are flattened using dot-separated key paths.
+    /// A catalog is a JSON object with `"schema_version": 1` (an integer);
+    /// every other leaf is a string, and nested objects form dot-separated
+    /// key paths. On an invalid catalog nothing is loaded and the error
+    /// names the problem (the caller prefixes the file).
     pub fn load_json(&mut self, locale: &str, json_str: &str) -> Result<(), String> {
-        let value: serde_json::Value = serde_json::from_str(json_str)
-            .map_err(|e| format!("_i18n_load: invalid JSON for locale '{}': {}", locale, e))?;
-
-        let mut flat: HashMap<String, String> = HashMap::new();
-        flatten_json(&value, String::new(), &mut flat);
+        let flat = parse_catalog(json_str)?;
         self.translations.insert(locale.to_string(), flat);
         if !self.load_order.iter().any(|l| l == locale) {
             self.load_order.push(locale.to_string());
         }
         Ok(())
+    }
+
+    /// The loaded locale a requested tag selects: the tag itself, else its
+    /// primary language (`fr-CA` selects `fr`). `None` when no catalog is
+    /// loaded for either.
+    pub fn resolve_loaded(&self, tag: &str) -> Option<String> {
+        if tag.is_empty() {
+            return None;
+        }
+        if self.translations.contains_key(tag) {
+            return Some(tag.to_string());
+        }
+        let primary = tag.split('-').next().unwrap_or(tag);
+        self.translations
+            .contains_key(primary)
+            .then(|| primary.to_string())
     }
 
     fn lookup_raw(&self, key: &str, locale: &str) -> Option<&str> {
@@ -272,12 +279,16 @@ impl LocaleState {
         //      technically valid in JSON strings but break JS parsers when
         //      embedded in a <script> block because they are treated as
         //      line-terminators in ECMAScript.
-        let safe = raw
-            .replace("</", r"<\/")
-            .replace('\u{2028}', "\\u2028")
-            .replace('\u{2029}', "\\u2029");
+        Some(html_safe_json(&raw))
+    }
 
-        Some(safe)
+    /// The fallback locale tag as an HTML-safe JSON string literal, for SSR
+    /// injection as `window.__CLEAN_I18N_FALLBACK__` (the browser runtime
+    /// uses that catalog when a key is missing from the active one).
+    pub fn fallback_as_json(&self) -> String {
+        let raw = serde_json::to_string(&self.fallback_locale)
+            .expect("serde_json::to_string of a string cannot fail");
+        html_safe_json(&raw)
     }
 
     /// The locale whose catalog holds the plural forms used by `tc`: the
@@ -305,7 +316,7 @@ impl LocaleState {
     pub fn translate_count(
         &self,
         key: &str,
-        count: i32,
+        count: i64,
         locale: &str,
         params_json: &str,
     ) -> String {
@@ -338,6 +349,14 @@ impl LocaleState {
     }
 }
 
+/// Make serialized JSON safe to embed inside a `<script>` element: `</`
+/// becomes `<\/` and U+2028 / U+2029 become their `\uXXXX` escapes.
+fn html_safe_json(raw: &str) -> String {
+    raw.replace("</", r"<\/")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
 const PLURAL_SUFFIXES: [&str; 6] = ["zero", "one", "two", "few", "many", "other"];
 
 pub type SharedLocaleState = Arc<RwLock<LocaleState>>;
@@ -350,28 +369,79 @@ pub fn create_shared_locale_state() -> SharedLocaleState {
 // JSON flattening
 // ---------------------------------------------------------------------------
 
-fn flatten_json(value: &serde_json::Value, prefix: String, out: &mut HashMap<String, String>) {
+/// The catalog format version this host reads.
+pub const CATALOG_SCHEMA_VERSION: u64 = 1;
+
+/// Parse and validate a catalog (LOC-04/05/06) into flat dot-path keys.
+fn parse_catalog(json_str: &str) -> Result<HashMap<String, String>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(json_str).map_err(|e| format!("invalid JSON: {}", e))?;
+    let serde_json::Value::Object(map) = value else {
+        return Err("a catalog must be a JSON object".to_string());
+    };
+    match map.get("schema_version") {
+        None => return Err("`schema_version` is missing (expected 1)".to_string()),
+        Some(serde_json::Value::Number(n)) if n.is_i64() || n.is_u64() => match n.as_u64() {
+            Some(CATALOG_SCHEMA_VERSION) => {}
+            Some(v) => {
+                return Err(format!(
+                    "`schema_version` {} is higher than the supported version {}",
+                    v, CATALOG_SCHEMA_VERSION
+                ));
+            }
+            None => {
+                return Err(format!("`schema_version` {} is not valid (expected 1)", n));
+            }
+        },
+        Some(other) => {
+            return Err(format!(
+                "`schema_version` must be the integer 1, found {}",
+                json_kind(other)
+            ));
+        }
+    }
+    let mut out = HashMap::new();
+    for (k, v) in &map {
+        if k == "schema_version" {
+            continue;
+        }
+        flatten_json(v, k.clone(), &mut out)?;
+    }
+    Ok(out)
+}
+
+fn json_kind(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "a boolean",
+        serde_json::Value::Number(_) => "a number",
+        serde_json::Value::String(_) => "a string",
+        serde_json::Value::Array(_) => "a list",
+        serde_json::Value::Object(_) => "an object",
+    }
+}
+
+fn flatten_json(
+    value: &serde_json::Value,
+    prefix: String,
+    out: &mut HashMap<String, String>,
+) -> Result<(), String> {
     match value {
         serde_json::Value::Object(map) => {
             for (k, v) in map {
-                let new_prefix = if prefix.is_empty() {
-                    k.clone()
-                } else {
-                    format!("{}.{}", prefix, k)
-                };
-                flatten_json(v, new_prefix, out);
+                flatten_json(v, format!("{}.{}", prefix, k), out)?;
             }
+            Ok(())
         }
         serde_json::Value::String(s) => {
             out.insert(prefix, s.clone());
+            Ok(())
         }
-        serde_json::Value::Number(n) => {
-            out.insert(prefix, n.to_string());
-        }
-        serde_json::Value::Bool(b) => {
-            out.insert(prefix, b.to_string());
-        }
-        _ => {}
+        other => Err(format!(
+            "`{}` must be a string, found {}",
+            prefix,
+            json_kind(other)
+        )),
     }
 }
 
@@ -403,7 +473,7 @@ fn interpolate(template: &str, params_json: &str) -> String {
     result
 }
 
-fn inject_count(params_json: &str, count: i32) -> String {
+fn inject_count(params_json: &str, count: i64) -> String {
     let mut obj: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(params_json).unwrap_or_default();
     obj.entry("count".to_string())
@@ -415,9 +485,9 @@ fn inject_count(params_json: &str, count: i32) -> String {
 // CLDR plural rules (simplified)
 // ---------------------------------------------------------------------------
 
-pub fn plural_category(count: i32, locale: &str, _key: &str, _state: &LocaleState) -> &'static str {
+pub fn plural_category(count: i64, locale: &str, _key: &str, _state: &LocaleState) -> &'static str {
     let primary = locale.split('-').next().unwrap_or(locale).to_lowercase();
-    let abs = count.unsigned_abs() as u64;
+    let abs = count.unsigned_abs();
 
     match primary.as_str() {
         "ar" => match abs {
@@ -937,14 +1007,11 @@ pub fn format_number_checked(
 // Date formatting
 // ---------------------------------------------------------------------------
 
-/// Format a Unix timestamp in seconds (the platform's time unit, see
-/// `_i18n_format_date` in function-registry.toml) as a locale-aware date.
-pub fn format_date(timestamp_seconds: f64, style: &str, locale: &str) -> String {
-    if timestamp_seconds.is_nan() || timestamp_seconds.is_infinite() {
-        return "Invalid Date".to_string();
-    }
-    let secs = timestamp_seconds as i64;
-    let dt: DateTime<Utc> = match Utc.timestamp_opt(secs, 0).single() {
+/// Format a Unix timestamp in milliseconds (UTC, `integer`) as a
+/// locale-aware date. A style that is not `short`/`medium`/`long`/`full`
+/// is a strftime pattern; use `format_date_checked` to reject it.
+pub fn format_date(timestamp_ms: i64, style: &str, locale: &str) -> String {
+    let dt: DateTime<Utc> = match Utc.timestamp_millis_opt(timestamp_ms).single() {
         Some(dt) => dt,
         None => return "Invalid Date".to_string(),
     };
@@ -957,6 +1024,19 @@ pub fn format_date(timestamp_seconds: f64, style: &str, locale: &str) -> String 
         "full" => format_date_full(&dt, &primary),
         pattern => dt.format(pattern).to_string(),
     }
+}
+
+/// `locale.formatDate` with its checks (LOC-17): an unknown style or an
+/// unknown (or empty) locale tag is an error.
+pub fn format_date_checked(timestamp_ms: i64, style: &str, locale: &str) -> Result<String, String> {
+    if !matches!(style, "short" | "medium" | "long" | "full") {
+        return Err(format!(
+            "unknown date style `{}` (expected short, medium, long or full)",
+            style
+        ));
+    }
+    check_locale_tag(locale)?;
+    Ok(format_date(timestamp_ms, style, locale))
 }
 
 fn format_date_short(dt: &DateTime<Utc>, primary: &str, _region: &str) -> String {
@@ -1310,7 +1390,7 @@ mod tests {
     fn test_translate_key_found() {
         let mut state = LocaleState::new("en");
         state
-            .load_json("en", r#"{"common": {"save": "Save"}}"#)
+            .load_json("en", r#"{"schema_version": 1, "common": {"save": "Save"}}"#)
             .unwrap();
         assert_eq!(state.translate("common.save", "en", "{}"), "Save");
     }
@@ -1319,9 +1399,14 @@ mod tests {
     fn test_default_locale_and_fallback_from_startup() {
         // frame.locale startup: load default (fr), load fallback (en), select fr.
         let mut state = LocaleState::new("en");
-        state.load_json("fr", r#"{"hello": "Bonjour"}"#).unwrap();
         state
-            .load_json("en", r#"{"hello": "Hello", "bye": "Goodbye"}"#)
+            .load_json("fr", r#"{"schema_version": 1, "hello": "Bonjour"}"#)
+            .unwrap();
+        state
+            .load_json(
+                "en",
+                r#"{"schema_version": 1, "hello": "Hello", "bye": "Goodbye"}"#,
+            )
             .unwrap();
         state.set_default_locale("fr");
         assert_eq!(state.default_locale, "fr");
@@ -1336,35 +1421,45 @@ mod tests {
     #[test]
     fn test_configure_sets_default_fallback_and_detection() {
         let mut state = LocaleState::new("en");
-        state.load_json("de", r#"{"hello": "Hallo"}"#).unwrap();
-        state.configure("fr", "en", Detection::Cookie);
+        state
+            .load_json("de", r#"{"schema_version": 1, "hello": "Hallo"}"#)
+            .unwrap();
+        state.configure("fr", "en", Detection::Manual);
         assert_eq!(state.default_locale, "fr");
         assert_eq!(state.fallback_locale, "en");
-        assert_eq!(state.detection, Some(Detection::Cookie));
+        assert_eq!(state.detection, Some(Detection::Manual));
         // A later startup locale.set changes the default, not the fallback.
         state.set_default_locale("de");
         assert_eq!(state.default_locale, "de");
         assert_eq!(state.fallback_locale, "en");
         // An empty fallback is the default.
-        state.configure("es", "", Detection::Header);
+        state.configure("es", "", Detection::Auto);
         assert_eq!(state.fallback_locale, "es");
     }
 
     #[test]
     fn test_detection_parse() {
-        assert_eq!(Detection::parse("header"), Some(Detection::Header));
-        assert_eq!(Detection::parse("cookie"), Some(Detection::Cookie));
-        assert_eq!(Detection::parse("query"), Some(Detection::Query));
+        // Updated: convergence decision lib-locale LOC-11 — only auto and manual
+        assert_eq!(Detection::parse("auto"), Some(Detection::Auto));
         assert_eq!(Detection::parse("manual"), Some(Detection::Manual));
-        assert_eq!(Detection::parse("Header"), None);
-        assert_eq!(Detection::parse("session"), None);
+        for old in ["header", "cookie", "query", "Auto", "session"] {
+            assert_eq!(Detection::parse(old), None, "{old}");
+        }
     }
 
     #[test]
     fn test_load_dir_loads_every_json_file() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("en.json"), r#"{"a": {"b": "AB"}}"#).unwrap();
-        std::fs::write(dir.path().join("pt-BR.json"), r#"{"a": {"b": "ab-br"}}"#).unwrap();
+        std::fs::write(
+            dir.path().join("en.json"),
+            r#"{"schema_version": 1, "a": {"b": "AB"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("pt-BR.json"),
+            r#"{"schema_version": 1, "a": {"b": "ab-br"}}"#,
+        )
+        .unwrap();
         std::fs::write(dir.path().join("notes.txt"), "skip").unwrap();
         let mut state = LocaleState::new("en");
         assert_eq!(
@@ -1389,7 +1484,7 @@ mod tests {
     fn test_translate_fallback_to_default() {
         let mut state = LocaleState::new("en");
         state
-            .load_json("en", r#"{"common": {"save": "Save"}}"#)
+            .load_json("en", r#"{"schema_version": 1, "common": {"save": "Save"}}"#)
             .unwrap();
         assert_eq!(state.translate("common.save", "fr", "{}"), "Save");
     }
@@ -1404,7 +1499,10 @@ mod tests {
     fn test_translate_interpolation() {
         let mut state = LocaleState::new("en");
         state
-            .load_json("en", r#"{"greeting": "Hello, {name}!"}"#)
+            .load_json(
+                "en",
+                r#"{"schema_version": 1, "greeting": "Hello, {name}!"}"#,
+            )
             .unwrap();
         assert_eq!(
             state.translate("greeting", "en", r#"{"name": "Alice"}"#),
@@ -1415,7 +1513,9 @@ mod tests {
     #[test]
     fn test_translate_bcp47_prefix() {
         let mut state = LocaleState::new("en");
-        state.load_json("fr", r#"{"save": "Sauvegarder"}"#).unwrap();
+        state
+            .load_json("fr", r#"{"schema_version": 1, "save": "Sauvegarder"}"#)
+            .unwrap();
         assert_eq!(state.translate("save", "fr-CA", "{}"), "Sauvegarder");
     }
 
@@ -1425,7 +1525,7 @@ mod tests {
         state
             .load_json(
                 "en",
-                r#"{
+                r#"{"schema_version": 1,
             "users_zero": "No users",
             "users_one": "One user",
             "users_other": "{count} users"
@@ -1446,13 +1546,13 @@ mod tests {
         state
             .load_json(
                 "en",
-                r#"{"users_zero": "No users", "users_one": "One user", "users_other": "{count} users"}"#,
+                r#"{"schema_version": 1, "users_zero": "No users", "users_one": "One user", "users_other": "{count} users"}"#,
             )
             .unwrap();
         state
             .load_json(
                 "fr",
-                r#"{"users_one": "{count} utilisateur", "users_other": "{count} utilisateurs"}"#,
+                r#"{"schema_version": 1, "users_one": "{count} utilisateur", "users_other": "{count} utilisateurs"}"#,
             )
             .unwrap();
         assert_eq!(
@@ -1471,7 +1571,7 @@ mod tests {
         state
             .load_json(
                 "fr",
-                r#"{"users_zero": "Aucun utilisateur", "users_other": "{count} utilisateurs"}"#,
+                r#"{"schema_version": 1, "users_zero": "Aucun utilisateur", "users_other": "{count} utilisateurs"}"#,
             )
             .unwrap();
         assert_eq!(
@@ -1488,10 +1588,12 @@ mod tests {
         state
             .load_json(
                 "en",
-                r#"{"users_zero": "No users", "users_one": "One user", "users_other": "{count} users"}"#,
+                r#"{"schema_version": 1, "users_zero": "No users", "users_one": "One user", "users_other": "{count} users"}"#,
             )
             .unwrap();
-        state.load_json("fr", r#"{"title": "Titre"}"#).unwrap();
+        state
+            .load_json("fr", r#"{"schema_version": 1, "title": "Titre"}"#)
+            .unwrap();
         assert_eq!(state.translate_count("users", 0, "fr", "{}"), "No users");
         assert_eq!(state.translate_count("users", 1, "fr", "{}"), "One user");
         assert_eq!(state.translate_count("missing", 1, "fr", "{}"), "missing");
@@ -1503,7 +1605,7 @@ mod tests {
         state
             .load_json(
                 "en",
-                r#"{"items_one": "One item", "items_other": "{count} items"}"#,
+                r#"{"schema_version": 1, "items_one": "One item", "items_other": "{count} items"}"#,
             )
             .unwrap();
         // No _zero: should fall back to _other
@@ -1648,30 +1750,163 @@ mod tests {
     #[test]
     fn test_format_date_medium_en() {
         // 2026-01-01 00:00:00 UTC = 1735689600
-        assert_eq!(format_date(1767225600.0, "medium", "en-US"), "Jan 1, 2026");
+        assert_eq!(format_date(1767225600000, "medium", "en-US"), "Jan 1, 2026");
     }
 
     #[test]
     fn test_format_date_short_en_us() {
-        assert_eq!(format_date(1767225600.0, "short", "en-US"), "1/1/26");
+        assert_eq!(format_date(1767225600000, "short", "en-US"), "1/1/26");
     }
 
     #[test]
     fn test_format_date_long_en() {
-        assert_eq!(format_date(1767225600.0, "long", "en"), "January 1, 2026");
+        assert_eq!(format_date(1767225600000, "long", "en"), "January 1, 2026");
     }
 
     #[test]
     fn test_format_date_full_en() {
         assert_eq!(
-            format_date(1767225600.0, "full", "en"),
+            format_date(1767225600000, "full", "en"),
             "Thursday, January 1, 2026"
         );
     }
 
     #[test]
     fn test_format_date_invalid() {
-        assert_eq!(format_date(f64::NAN, "short", "en"), "Invalid Date");
+        // Updated: convergence decision lib-locale LOC-16 — timestamps are i64 milliseconds
+        assert_eq!(format_date(i64::MAX, "short", "en"), "Invalid Date");
+    }
+
+    #[test]
+    fn date_timestamp_is_milliseconds() {
+        // 2026-01-01 00:00:00.500 UTC; the milliseconds do not change the day.
+        assert_eq!(format_date(1767225600500, "medium", "en-US"), "Jan 1, 2026");
+        // A seconds value read as milliseconds lands in January 1970.
+        assert_eq!(format_date(1767225600, "medium", "en-US"), "Jan 21, 1970");
+    }
+
+    #[test]
+    fn date_checked_rejects_unknown_style_and_tag() {
+        assert_eq!(
+            format_date_checked(1767225600000, "short", "en-US").unwrap(),
+            "1/1/26"
+        );
+        assert!(format_date_checked(1767225600000, "weird", "en").is_err());
+        assert!(format_date_checked(1767225600000, "", "en").is_err());
+        assert!(format_date_checked(1767225600000, "short", "zz-ZZ").is_err());
+        assert!(format_date_checked(1767225600000, "short", "").is_err());
+    }
+
+    #[test]
+    fn catalog_needs_schema_version_one() {
+        let mut state = LocaleState::new("en");
+        let missing = state.load_json("en", r#"{"a": "A"}"#).unwrap_err();
+        assert!(missing.contains("schema_version"), "{missing}");
+        for bad in [
+            r#"{"schema_version": "1", "a": "A"}"#,
+            r#"{"schema_version": 1.0, "a": "A"}"#,
+            r#"{"schema_version": null, "a": "A"}"#,
+            r#"{"schema_version": 0, "a": "A"}"#,
+        ] {
+            assert!(state.load_json("en", bad).is_err(), "{bad}");
+        }
+        let higher = state
+            .load_json("en", r#"{"schema_version": 2, "a": "A"}"#)
+            .unwrap_err();
+        assert!(higher.contains("higher"), "{higher}");
+        assert!(state.translations.is_empty());
+        state
+            .load_json("en", r#"{"schema_version": 1, "a": "A"}"#)
+            .unwrap();
+        // schema_version is not a translation key.
+        assert_eq!(
+            state.translate("schema_version", "en", "{}"),
+            "schema_version"
+        );
+        assert_eq!(state.translate("a", "en", "{}"), "A");
+    }
+
+    #[test]
+    fn catalog_leaves_must_be_strings() {
+        let mut state = LocaleState::new("en");
+        for (json, kind) in [
+            (r#"{"schema_version": 1, "n": 5}"#, "`n`"),
+            (r#"{"schema_version": 1, "g": {"on": true}}"#, "`g.on`"),
+            (r#"{"schema_version": 1, "x": null}"#, "`x`"),
+            (r#"{"schema_version": 1, "l": {"m": ["a"]}}"#, "`l.m`"),
+        ] {
+            let e = state.load_json("en", json).unwrap_err();
+            assert!(e.contains(kind), "{e}");
+        }
+        assert!(state.load_json("en", "[]").is_err());
+        assert!(state.load_json("en", "{not json").is_err());
+        // A nested key named schema_version is an ordinary key.
+        state
+            .load_json(
+                "en",
+                r#"{"schema_version": 1, "a": {"schema_version": "x"}}"#,
+            )
+            .unwrap();
+        assert_eq!(state.translate("a.schema_version", "en", "{}"), "x");
+    }
+
+    #[test]
+    fn load_dir_error_names_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("en.json"), r#"{"a": "A"}"#).unwrap();
+        let errors = LocaleState::new("en").load_dir(dir.path()).unwrap_err();
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("en.json: "), "{errors:?}");
+        assert!(errors[0].contains("schema_version"), "{errors:?}");
+    }
+
+    #[test]
+    fn resolve_loaded_exact_then_primary() {
+        let mut state = LocaleState::new("en");
+        state
+            .load_json("fr", r#"{"schema_version": 1, "a": "A"}"#)
+            .unwrap();
+        state
+            .load_json("pt-BR", r#"{"schema_version": 1, "a": "A"}"#)
+            .unwrap();
+        assert_eq!(state.resolve_loaded("fr").as_deref(), Some("fr"));
+        assert_eq!(state.resolve_loaded("fr-CA").as_deref(), Some("fr"));
+        assert_eq!(state.resolve_loaded("pt-BR").as_deref(), Some("pt-BR"));
+        assert_eq!(state.resolve_loaded("pt"), None);
+        assert_eq!(state.resolve_loaded("xx"), None);
+        assert_eq!(state.resolve_loaded(""), None);
+    }
+
+    #[test]
+    fn fallback_as_json_is_a_html_safe_string_literal() {
+        let mut state = LocaleState::new("en");
+        state.configure("en", "fr", Detection::Auto);
+        assert_eq!(state.fallback_as_json(), "\"fr\"");
+        state.configure("en", "a</script>b\u{2028}", Detection::Auto);
+        let json = state.fallback_as_json();
+        assert!(!json.contains("</"), "{json}");
+        assert!(!json.contains('\u{2028}'), "{json}");
+        // An empty fallback is the default locale.
+        state.configure("de", "", Detection::Auto);
+        assert_eq!(state.fallback_as_json(), "\"de\"");
+    }
+
+    #[test]
+    fn plural_count_is_64_bit() {
+        let state = LocaleState::new("en");
+        // 2^32 + 1 truncated to 32 bits is 1 ("one"); it must stay "other".
+        assert_eq!(plural_category(4_294_967_297, "en", "k", &state), "other");
+        assert_eq!(plural_category(-4_294_967_296, "pl", "k", &state), "many");
+        let mut s = LocaleState::new("en");
+        s.load_json(
+            "en",
+            r#"{"schema_version": 1, "u_one": "one", "u_other": "{count} users"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            s.translate_count("u", 4_294_967_297, "en", "{}"),
+            "4294967297 users"
+        );
     }
 
     #[test]
@@ -1688,7 +1923,7 @@ mod tests {
         state
             .load_json(
                 "en",
-                r#"{"users": {"greeting": "Hello", "bye": "Goodbye"}}"#,
+                r#"{"schema_version": 1, "users": {"greeting": "Hello", "bye": "Goodbye"}}"#,
             )
             .unwrap();
         assert_eq!(state.translate("users.greeting", "en", "{}"), "Hello");
@@ -1729,10 +1964,16 @@ mod tests {
     fn bundle_as_json_contains_loaded_translations() {
         let mut state = LocaleState::new("en");
         state
-            .load_json("en", r#"{"greeting": "Hello", "farewell": "Goodbye"}"#)
+            .load_json(
+                "en",
+                r#"{"schema_version": 1, "greeting": "Hello", "farewell": "Goodbye"}"#,
+            )
             .unwrap();
         state
-            .load_json("fr", r#"{"greeting": "Bonjour", "farewell": "Au revoir"}"#)
+            .load_json(
+                "fr",
+                r#"{"schema_version": 1, "greeting": "Bonjour", "farewell": "Au revoir"}"#,
+            )
             .unwrap();
 
         let json_str = state
@@ -1778,7 +2019,7 @@ mod tests {
         state
             .load_json(
                 "en",
-                "{ \"xss\": \"</script><script>alert(1)</script>\", \"ls\": \"\u{2028}\" }",
+                "{ \"schema_version\": 1, \"xss\": \"</script><script>alert(1)</script>\", \"ls\": \"\u{2028}\" }",
             )
             .unwrap();
 

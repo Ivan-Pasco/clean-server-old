@@ -8,7 +8,7 @@
 //!   at startup sets the module default; during a request it changes only
 //!   that request's locale. `_i18n_configure` (the `locale:` block) loads
 //!   every translation file of the path and selects how requests choose
-//!   their locale (`detection = header | cookie | query | manual`).
+//!   their locale (`detection = auto | manual`).
 //! - Sessions (frame-auth AUTH-S001/S011): a session stored with
 //!   `_session_store` during a request is that request's session, and a later
 //!   request finds it through the application's configured cookie name.
@@ -26,7 +26,13 @@ use wasmtime::{Engine, Instance, Module, Store};
 
 const DRIVER_WAT: &str = r#"
 (module
-  (import "env" "_i18n_set_locale" (func $set_locale (param i32 i32)))
+  ;; Updated: convergence decision lib-locale LOC-13 — set_locale returns 0 or 1
+  (import "env" "_i18n_set_locale" (func $set_locale (param i32 i32) (result i64)))
+  (import "env" "_i18n_t_count" (func $t_count (param i32 i32 i64 i32 i32) (result i32)))
+  (import "env" "_i18n_format_number" (func $fmt_number (param f64 i32 i32 i32 i32) (result i32)))
+  (import "env" "_i18n_format_currency" (func $fmt_currency (param f64 i32 i32 i32 i32) (result i32)))
+  ;; Updated: convergence decision lib-locale LOC-16 — the timestamp is i64 milliseconds
+  (import "env" "_i18n_format_date" (func $fmt_date (param i64 i32 i32 i32 i32) (result i32)))
   (import "env" "_i18n_locale" (func $locale (result i32)))
   (import "env" "_i18n_configure" (func $configure (param i32 i32 i32 i32 i32 i32 i32 i32)))
   (import "env" "_i18n_t" (func $t (param i32 i32 i32 i32) (result i32)))
@@ -52,7 +58,15 @@ const DRIVER_WAT: &str = r#"
         (i32.const -8)))
     (local.get $ptr))
 
-  (func (export "set_locale") (param i32 i32) (call $set_locale (local.get 0) (local.get 1)))
+  (func (export "set_locale") (param i32 i32) (result i64) (call $set_locale (local.get 0) (local.get 1)))
+  (func (export "t_count") (param i32 i32 i64 i32 i32) (result i32)
+    (call $t_count (local.get 0) (local.get 1) (local.get 2) (local.get 3) (local.get 4)))
+  (func (export "fmt_number") (param f64 i32 i32 i32 i32) (result i32)
+    (call $fmt_number (local.get 0) (local.get 1) (local.get 2) (local.get 3) (local.get 4)))
+  (func (export "fmt_currency") (param f64 i32 i32 i32 i32) (result i32)
+    (call $fmt_currency (local.get 0) (local.get 1) (local.get 2) (local.get 3) (local.get 4)))
+  (func (export "fmt_date") (param i64 i32 i32 i32 i32) (result i32)
+    (call $fmt_date (local.get 0) (local.get 1) (local.get 2) (local.get 3) (local.get 4)))
   (func (export "locale") (result i32) (call $locale))
   (func (export "configure") (param i32 i32 i32 i32 i32 i32 i32 i32)
     (call $configure (local.get 0) (local.get 1) (local.get 2) (local.get 3)
@@ -127,13 +141,64 @@ impl Driver {
         f.call(&mut self.store, (raw, len)).unwrap()
     }
 
-    fn set_locale(&mut self, tag: &str) {
+    /// `_i18n_set_locale(tag)`: 0 on success, 1 when no catalog is loaded.
+    fn set_locale(&mut self, tag: &str) -> i64 {
         let (_, raw, len) = self.put(tag);
         let f = self
             .instance
-            .get_typed_func::<(i32, i32), ()>(&mut self.store, "set_locale")
+            .get_typed_func::<(i32, i32), i64>(&mut self.store, "set_locale")
             .unwrap();
-        f.call(&mut self.store, (raw, len)).unwrap();
+        f.call(&mut self.store, (raw, len)).unwrap()
+    }
+
+    /// `tc(key, count, "{}")`.
+    fn t_count(&mut self, key: &str, count: i64) -> String {
+        let (_, k, kl) = self.put(key);
+        let (_, p, pl) = self.put("{}");
+        let f = self
+            .instance
+            .get_typed_func::<(i32, i32, i64, i32, i32), i32>(&mut self.store, "t_count")
+            .unwrap();
+        let ptr = f.call(&mut self.store, (k, kl, count, p, pl)).unwrap();
+        self.read(ptr)
+    }
+
+    /// A formatter result: `None` for the failure value (null pointer).
+    fn formatted(&mut self, ptr: i32) -> Option<String> {
+        if ptr == 0 { None } else { Some(self.read(ptr)) }
+    }
+
+    fn format_number(&mut self, value: f64, tag: &str, options: &str) -> Option<String> {
+        let (_, t, tl) = self.put(tag);
+        let (_, o, ol) = self.put(options);
+        let f = self
+            .instance
+            .get_typed_func::<(f64, i32, i32, i32, i32), i32>(&mut self.store, "fmt_number")
+            .unwrap();
+        let ptr = f.call(&mut self.store, (value, t, tl, o, ol)).unwrap();
+        self.formatted(ptr)
+    }
+
+    fn format_currency(&mut self, value: f64, code: &str, tag: &str) -> Option<String> {
+        let (_, c, cl) = self.put(code);
+        let (_, t, tl) = self.put(tag);
+        let f = self
+            .instance
+            .get_typed_func::<(f64, i32, i32, i32, i32), i32>(&mut self.store, "fmt_currency")
+            .unwrap();
+        let ptr = f.call(&mut self.store, (value, c, cl, t, tl)).unwrap();
+        self.formatted(ptr)
+    }
+
+    fn format_date(&mut self, ms: i64, style: &str, tag: &str) -> Option<String> {
+        let (_, s, sl) = self.put(style);
+        let (_, t, tl) = self.put(tag);
+        let f = self
+            .instance
+            .get_typed_func::<(i64, i32, i32, i32, i32), i32>(&mut self.store, "fmt_date")
+            .unwrap();
+        let ptr = f.call(&mut self.store, (ms, s, sl, t, tl)).unwrap();
+        self.formatted(ptr)
     }
 
     fn locale(&mut self) -> String {
@@ -143,6 +208,18 @@ impl Driver {
 
     /// `_i18n_configure(default, fallback, detection, path)`.
     fn configure(&mut self, default: &str, fallback: &str, detection: &str, path: &str) {
+        self.try_configure(default, fallback, detection, path)
+            .unwrap();
+    }
+
+    /// Like `configure`, returning the trap message when the program must stop.
+    fn try_configure(
+        &mut self,
+        default: &str,
+        fallback: &str,
+        detection: &str,
+        path: &str,
+    ) -> Result<(), String> {
         let (_, d, dl) = self.put(default);
         let (_, f, fl) = self.put(fallback);
         let (_, m, ml) = self.put(detection);
@@ -155,7 +232,7 @@ impl Driver {
             )
             .unwrap();
         func.call(&mut self.store, (d, dl, f, fl, m, ml, p, pl))
-            .unwrap();
+            .map_err(|e| format!("{e:#}"))
     }
 
     /// `t(key, "{}")`.
@@ -206,7 +283,16 @@ async fn locale_default_from_startup_and_per_request_set() {
     init_state.initializing = true;
     let locale_state = init_state.locale_state.clone();
     let mut init = Driver::new(&engine, &module, init_state);
-    init.set_locale("fr");
+    // Updated: convergence decision lib-locale LOC-13 — only loaded locales
+    // can be selected, so the startup code loads the catalogs first.
+    for tag in ["fr", "de", "es", "it"] {
+        locale_state
+            .try_write()
+            .unwrap()
+            .load_json(tag, r#"{"schema_version": 1, "hello": "x"}"#)
+            .unwrap();
+    }
+    assert_eq!(init.set_locale("fr"), 0);
 
     let fresh_request = |headers: &[(&str, &str)], query: &[(&str, &str)]| {
         let mut state = WasmState::new(router.clone());
@@ -219,7 +305,7 @@ async fn locale_default_from_startup_and_per_request_set() {
     // request only.
     let mut req = fresh_request(&[], &[]);
     assert_eq!(req.locale(), "fr");
-    req.set_locale("de");
+    assert_eq!(req.set_locale("de"), 0);
     assert_eq!(req.locale(), "de");
 
     let mut next = fresh_request(&[], &[]);
@@ -240,13 +326,17 @@ async fn locale_default_from_startup_and_per_request_set() {
 fn translations_dir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
     let files = [
-        ("en", r#"{"hello": "Hello", "bye": "Goodbye"}"#),
+        // Updated: convergence decision lib-locale LOC-04 — schema_version is required
+        (
+            "en",
+            r#"{"schema_version": 1, "hello": "Hello", "bye": "Goodbye"}"#,
+        ),
         (
             "fr",
-            r#"{"hello": "Bonjour", "bye": "Au revoir", "only_fr": "Seulement"}"#,
+            r#"{"schema_version": 1, "hello": "Bonjour", "bye": "Au revoir", "only_fr": "Seulement"}"#,
         ),
-        ("de", r#"{"hello": "Hallo"}"#),
-        ("es", r#"{"hello": "Hola"}"#),
+        ("de", r#"{"schema_version": 1, "hello": "Hallo"}"#),
+        ("es", r#"{"schema_version": 1, "hello": "Hola"}"#),
     ];
     for (tag, json) in files {
         std::fs::write(dir.path().join(format!("{tag}.json")), json).unwrap();
@@ -287,7 +377,7 @@ fn configured_module(
 async fn configure_loads_every_translation_file_and_detects_from_header() {
     let (engine, module) = setup();
     let dir = translations_dir();
-    let fresh = configured_module(&engine, &module, "header", dir.path());
+    let fresh = configured_module(&engine, &module, "auto", dir.path());
 
     // Without a preference the request gets the default locale.
     let mut plain = fresh(&[], &[]);
@@ -305,49 +395,208 @@ async fn configure_loads_every_translation_file_and_detects_from_header() {
     let mut spanish = fresh(&[("accept-language", "es")], &[]);
     assert_eq!(spanish.t("hello"), "Hola");
 
-    // detection = "header": the query parameter and the cookie are ignored.
+    // Updated: convergence decision lib-locale LOC-11 — auto reads the query
+    // parameter, then the cookie, then the header.
     let mut other = fresh(&[("Cookie", "cl_locale=fr")], &[("locale", "es")]);
-    assert_eq!(other.locale(), "en");
+    assert_eq!(other.locale(), "es");
     // An Accept-Language with no loaded locale falls back to the default.
     let mut unknown = fresh(&[("Accept-Language", "ja")], &[]);
     assert_eq!(unknown.locale(), "en");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn configure_detection_cookie_query_and_manual() {
+async fn configure_detection_chain_skips_unloaded_values_and_manual_ignores_requests() {
     let (engine, module) = setup();
     let dir = translations_dir();
     let all = [
         ("Cookie", "theme=dark; cl_locale=fr"),
         ("Accept-Language", "de"),
     ];
-    let query = [("locale", "es")];
 
-    let by_cookie = configured_module(&engine, &module, "cookie", dir.path());
-    let mut req = by_cookie(&all, &query);
+    // Updated: convergence decision lib-locale LOC-11 — one chain, every
+    // source checked against the loaded locales.
+    let auto = configured_module(&engine, &module, "auto", dir.path());
     assert_eq!(
-        req.locale(),
-        "fr",
-        "detection = cookie reads cl_locale only"
+        auto(&all, &[("locale", "es")]).locale(),
+        "es",
+        "query first"
     );
-    assert_eq!(req.t("hello"), "Bonjour");
+    assert_eq!(auto(&all, &[]).locale(), "fr", "then the cookie");
     assert_eq!(
-        by_cookie(&[("Accept-Language", "de")], &query).locale(),
+        auto(&[("Accept-Language", "de")], &[]).locale(),
+        "de",
+        "then the header"
+    );
+    // An unloaded query value is skipped; the next source decides.
+    assert_eq!(auto(&all, &[("locale", "xx")]).locale(), "fr");
+    assert_eq!(
+        auto(&[("Cookie", "cl_locale=ja")], &[("locale", "zz")]).locale(),
         "en"
     );
-
-    let by_query = configured_module(&engine, &module, "query", dir.path());
-    let mut req = by_query(&all, &query);
-    assert_eq!(req.locale(), "es", "detection = query reads ?locale= only");
-    assert_eq!(req.t("hello"), "Hola");
-    assert_eq!(by_query(&all, &[]).locale(), "en");
+    assert_eq!(
+        auto(
+            &[
+                ("Cookie", "cl_locale=ja"),
+                ("Accept-Language", "ja, de;q=0.8")
+            ],
+            &[]
+        )
+        .locale(),
+        "de"
+    );
+    // A regional tag selects its primary language.
+    assert_eq!(auto(&[], &[("locale", "fr-CA")]).locale(), "fr");
+    assert_eq!(auto(&[("Cookie", "cl_locale=es-MX")], &[]).locale(), "es");
+    // An unknown detection value is logged and treated as auto.
+    let unknown = configured_module(&engine, &module, "header", dir.path());
+    assert_eq!(unknown(&all, &[("locale", "es")]).locale(), "es");
 
     let manual = configured_module(&engine, &module, "manual", dir.path());
-    let mut req = manual(&all, &query);
+    let mut req = manual(&all, &[("locale", "es")]);
     assert_eq!(req.locale(), "en", "detection = manual ignores the request");
-    req.set_locale("de");
+    assert_eq!(req.set_locale("de"), 0);
     assert_eq!(req.locale(), "de", "locale.set still selects the locale");
     assert_eq!(req.t("hello"), "Hallo");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_locale_accepts_only_loaded_locales() {
+    let (engine, module) = setup();
+    let dir = translations_dir();
+    let fresh = configured_module(&engine, &module, "auto", dir.path());
+    let mut req = fresh(&[], &[]);
+    assert_eq!(req.set_locale("xx"), 1);
+    assert_eq!(req.set_locale(""), 1);
+    assert_eq!(req.set_locale("ja"), 1);
+    assert_eq!(req.locale(), "en", "a refused set changes nothing");
+    assert_eq!(req.set_locale("fr-CA"), 0, "its primary language is loaded");
+    assert_eq!(req.locale(), "fr-CA");
+    assert_eq!(req.set_locale("de"), 0);
+    assert_eq!(req.locale(), "de");
+    assert_eq!(req.set_locale("xx"), 1);
+    assert_eq!(req.locale(), "de");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_set_locale_checks_the_catalog_too() {
+    let (engine, module) = setup();
+    let router = Arc::new(Router::new());
+    let mut init_state = WasmState::new(router);
+    init_state.initializing = true;
+    let locale_state = init_state.locale_state.clone();
+    let mut init = Driver::new(&engine, &module, init_state);
+    assert_eq!(init.set_locale("fr"), 1);
+    assert_eq!(locale_state.try_read().unwrap().default_locale, "en");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_catalog_stops_the_program() {
+    let (engine, module) = setup();
+    let bad: [(&str, &str); 6] = [
+        ("{not json", "bad.json"),
+        (r#"{"a": "A"}"#, "schema_version"),
+        (r#"{"schema_version": 2, "a": "A"}"#, "higher"),
+        (r#"{"schema_version": "1"}"#, "schema_version"),
+        (r#"{"schema_version": 1, "n": 5}"#, "`n`"),
+        (r#"{"schema_version": 1, "l": ["a"]}"#, "`l`"),
+    ];
+    for (json, expect) in bad {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("en.json"), r#"{"schema_version": 1}"#).unwrap();
+        std::fs::write(dir.path().join("bad.json"), json).unwrap();
+        let mut init_state = WasmState::new(Arc::new(Router::new()));
+        init_state.initializing = true;
+        let mut init = Driver::new(&engine, &module, init_state);
+        let err = init
+            .try_configure("en", "", "auto", dir.path().to_str().unwrap())
+            .unwrap_err();
+        assert!(err.contains("bad.json: "), "{err}");
+        assert!(err.contains(expect), "{err}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn formatters_need_an_explicit_known_tag_and_dates_are_milliseconds() {
+    let (engine, module) = setup();
+    let mut d = Driver::new(&engine, &module, WasmState::new(Arc::new(Router::new())));
+    // 2026-01-01 00:00:00 UTC in milliseconds.
+    let ms = 1_767_225_600_000;
+    assert_eq!(
+        d.format_date(ms, "medium", "en-US").as_deref(),
+        Some("Jan 1, 2026")
+    );
+    assert_eq!(
+        d.format_date(ms, "short", "en-US").as_deref(),
+        Some("1/1/26")
+    );
+    assert_eq!(d.format_date(ms, "medium", ""), None, "empty tag fails");
+    assert_eq!(d.format_date(ms, "medium", "zz-ZZ"), None, "unknown tag");
+    assert_eq!(d.format_date(ms, "weird", "en"), None, "unknown style");
+    assert_eq!(d.format_date(ms, "", "en"), None, "empty style");
+
+    assert_eq!(
+        d.format_number(1234.5, "en-US", "{}").as_deref(),
+        Some("1,234.50")
+    );
+    assert_eq!(d.format_number(1234.5, "", "{}"), None, "empty tag fails");
+    assert_eq!(
+        d.format_currency(5.0, "USD", "en-US").as_deref(),
+        Some("$5.00")
+    );
+    assert_eq!(d.format_currency(5.0, "USD", ""), None, "empty tag fails");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tc_count_is_64_bit() {
+    let (engine, module) = setup();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("en.json"),
+        r#"{"schema_version": 1, "u_one": "one user", "u_other": "{count} users"}"#,
+    )
+    .unwrap();
+    let mut init_state = WasmState::new(Arc::new(Router::new()));
+    init_state.initializing = true;
+    let mut init = Driver::new(&engine, &module, init_state);
+    init.configure("en", "", "auto", dir.path().to_str().unwrap());
+    assert_eq!(init.t_count("u", 1), "one user");
+    // 2^32 + 1 would truncate to 1 in 32 bits.
+    assert_eq!(init.t_count("u", 4_294_967_297), "4294967297 users");
+}
+
+#[test]
+fn i18n_dot_aliases_are_not_registered() {
+    let engine = Engine::default();
+    let linker = create_linker(&engine).expect("server linker");
+    let mut store = Store::new(&engine, WasmState::new(Arc::new(Router::new())));
+    // The canonical names stay, with the registered dot names `t`, `tc`, `locale.*`.
+    for name in [
+        "_i18n_t",
+        "_i18n_set_locale",
+        "t",
+        "tc",
+        "locale.set",
+        "locale.formatDate",
+    ] {
+        assert!(linker.get(&mut store, "env", name).is_some(), "{name}");
+    }
+    for name in [
+        "i18n.t",
+        "i18n.tc",
+        "i18n.locale",
+        "i18n.setLocale",
+        "i18n.set_locale",
+        "i18n.t_count",
+        "i18n.formatNumber",
+        "i18n.format_number",
+        "i18n.formatCurrency",
+        "i18n.formatDate",
+    ] {
+        assert!(
+            linker.get(&mut store, "env", name).is_none(),
+            "{name} must not be registered"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

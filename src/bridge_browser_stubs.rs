@@ -29,73 +29,24 @@ macro_rules! stub {
 }
 
 pub fn register_browser_stubs(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
-    // ===== category: api (15 fns) =====
-    stub!(linker, "_api_auth", |_caller: Caller<'_, WasmState>,
-                                _a0: i32,
-                                _a1: i32,
-                                _a2: i32,
-                                _a3: i32|
-     -> i64 { 0 });
+    // ===== category: api (7 fns) =====
     stub!(
         linker,
-        "_api_body",
+        "_api_error",
         |mut caller: Caller<'_, WasmState>| -> i32 { write_string_to_caller(&mut caller, "") }
     );
-    stub!(linker, "_api_clearAuth", |_caller: Caller<
-        '_,
-        WasmState,
-    >|
-     -> i64 { 0 });
-    stub!(linker, "_api_delete", |_caller: Caller<'_, WasmState>,
-                                  _a0: i32,
-                                  _a1: i32,
-                                  _a2: i32,
-                                  _a3: i32|
-     -> i64 { 0 });
-    stub!(linker, "_api_get", |_caller: Caller<'_, WasmState>,
-                               _a0: i32,
-                               _a1: i32,
-                               _a2: i32,
-                               _a3: i32|
-     -> i64 { 0 });
-    stub!(linker, "_api_header", |_caller: Caller<'_, WasmState>,
-                                  _a0: i32,
-                                  _a1: i32,
-                                  _a2: i32,
-                                  _a3: i32|
-     -> i64 { 0 });
-    stub!(linker, "_api_json", |mut caller: Caller<'_, WasmState>,
-                                _a0: i32,
-                                _a1: i32|
-     -> i32 {
-        write_string_to_caller(&mut caller, "")
-    });
     stub!(linker, "_api_ok", |_caller: Caller<'_, WasmState>| -> i64 {
         0
     });
-    stub!(linker, "_api_patch", |_caller: Caller<'_, WasmState>,
-                                 _a0: i32,
-                                 _a1: i32,
-                                 _a2: i32,
-                                 _a3: i32,
-                                 _a4: i32,
-                                 _a5: i32|
-     -> i64 { 0 });
-    stub!(linker, "_api_post", |_caller: Caller<'_, WasmState>,
-                                _a0: i32,
-                                _a1: i32,
-                                _a2: i32,
-                                _a3: i32,
-                                _a4: i32,
-                                _a5: i32|
-     -> i64 { 0 });
-    stub!(linker, "_api_put", |_caller: Caller<'_, WasmState>,
-                               _a0: i32,
-                               _a1: i32,
-                               _a2: i32,
-                               _a3: i32,
-                               _a4: i32,
-                               _a5: i32|
+    stub!(linker, "_api_request", |_caller: Caller<'_, WasmState>,
+                                   _a0: i32,
+                                   _a1: i32,
+                                   _a2: i32,
+                                   _a3: i32,
+                                   _a4: i32,
+                                   _a5: i32,
+                                   _a6: i32,
+                                   _a7: i32|
      -> i64 { 0 });
     stub!(linker, "_api_responseHeader", |mut caller: Caller<
         '_,
@@ -106,24 +57,29 @@ pub fn register_browser_stubs(linker: &mut Linker<WasmState>) -> RuntimeResult<(
      -> i32 {
         write_string_to_caller(&mut caller, "")
     });
+    stub!(linker, "_api_send_files", |_caller: Caller<
+        '_,
+        WasmState,
+    >,
+                                      _a0: i32,
+                                      _a1: i32,
+                                      _a2: i32,
+                                      _a3: i32,
+                                      _a4: i32,
+                                      _a5: i32,
+                                      _a6: i32,
+                                      _a7: i32|
+     -> i64 { 0 });
     stub!(
         linker,
         "_api_status",
         |_caller: Caller<'_, WasmState>| -> i64 { 0 }
     );
-    stub!(linker, "_api_submit", |_caller: Caller<'_, WasmState>,
-                                  _a0: i32,
-                                  _a1: i32,
-                                  _a2: i32,
-                                  _a3: i32,
-                                  _a4: i32,
-                                  _a5: i32,
-                                  _a6: i32,
-                                  _a7: i32|
-     -> i64 { 0 });
-    stub!(linker, "_api_timeout", |_caller: Caller<'_, WasmState>,
-                                   _a0: i64|
-     -> i64 { 0 });
+    stub!(
+        linker,
+        "_api_text",
+        |mut caller: Caller<'_, WasmState>| -> i32 { write_string_to_caller(&mut caller, "") }
+    );
 
     // ===== category: console (7 fns) =====
     stub!(linker, "_assert", |_caller: Caller<'_, WasmState>,
@@ -156,108 +112,57 @@ pub fn register_browser_stubs(linker: &mut Linker<WasmState>) -> RuntimeResult<(
                              _a1: i32|
      -> i64 { 0 });
 
-    // ===== category: feed (7 fns) =====
-    stub!(linker, "_feed_close", |_caller: Caller<'_, WasmState>,
-                                  _a0: i64|
+    // ===== category: live (7 fns) =====
+    stub!(linker, "_live_connect", |_caller: Caller<'_, WasmState>,
+                                    _a0: i32,
+                                    _a1: i32|
      -> i64 { 0 });
-    stub!(
-        linker,
-        "_feed_connId",
-        |_caller: Caller<'_, WasmState>| -> i64 { 0 }
-    );
-    stub!(
-        linker,
-        "_feed_data",
-        |mut caller: Caller<'_, WasmState>| -> i32 { write_string_to_caller(&mut caller, "") }
-    );
-    stub!(linker, "_feed_eventType", |mut caller: Caller<
-        '_,
-        WasmState,
-    >|
-     -> i32 {
-        write_string_to_caller(&mut caller, "")
-    });
-    stub!(linker, "_feed_lastId", |mut caller: Caller<
-        '_,
-        WasmState,
-    >|
-     -> i32 {
-        write_string_to_caller(&mut caller, "")
-    });
-    stub!(linker, "_feed_on", |_caller: Caller<'_, WasmState>,
-                               _a0: i64,
-                               _a1: i32,
-                               _a2: i32,
-                               _a3: i32,
-                               _a4: i32|
-     -> i64 { 0 });
-    stub!(linker, "_feed_open", |_caller: Caller<'_, WasmState>,
-                                 _a0: i32,
-                                 _a1: i32,
-                                 _a2: i32,
-                                 _a3: i32,
-                                 _a4: i32,
-                                 _a5: i32|
-     -> i64 { 0 });
-
-    // ===== category: live (9 fns) =====
-    stub!(linker, "_live_close", |_caller: Caller<'_, WasmState>,
-                                  _a0: i64|
-     -> i64 { 0 });
-    stub!(linker, "_live_closeCode", |_caller: Caller<
-        '_,
-        WasmState,
-    >|
-     -> i64 { 0 });
-    stub!(linker, "_live_closeReason", |mut caller: Caller<
-        '_,
-        WasmState,
-    >|
-     -> i32 {
-        write_string_to_caller(&mut caller, "")
-    });
-    stub!(
-        linker,
-        "_live_connId",
-        |_caller: Caller<'_, WasmState>| -> i64 { 0 }
-    );
-    stub!(linker, "_live_error", |mut caller: Caller<
-        '_,
-        WasmState,
-    >|
-     -> i32 {
-        write_string_to_caller(&mut caller, "")
-    });
-    stub!(linker, "_live_message", |mut caller: Caller<
-        '_,
-        WasmState,
-    >|
-     -> i32 {
-        write_string_to_caller(&mut caller, "")
-    });
-    stub!(linker, "_live_open", |_caller: Caller<'_, WasmState>,
-                                 _a0: i32,
-                                 _a1: i32,
-                                 _a2: i32,
-                                 _a3: i32,
-                                 _a4: i32,
-                                 _a5: i32,
-                                 _a6: i32,
-                                 _a7: i32|
-     -> i64 { 0 });
-    stub!(linker, "_live_send", |_caller: Caller<'_, WasmState>,
-                                 _a0: i64,
-                                 _a1: i32,
-                                 _a2: i32|
-     -> i64 { 0 });
-    stub!(linker, "_live_state", |mut caller: Caller<
+    stub!(linker, "_live_disconnect", |_caller: Caller<
         '_,
         WasmState,
     >,
-                                  _a0: i64|
-     -> i32 {
-        write_string_to_caller(&mut caller, "")
-    });
+                                       _a0: i32,
+                                       _a1: i32|
+     -> i64 { 0 });
+    stub!(linker, "_live_is_connected", |_caller: Caller<
+        '_,
+        WasmState,
+    >,
+                                         _a0: i32,
+                                         _a1: i32|
+     -> i64 { 0 });
+    stub!(linker, "_live_on_close", |_caller: Caller<
+        '_,
+        WasmState,
+    >,
+                                     _a0: i32,
+                                     _a1: i32,
+                                     _a2: i32,
+                                     _a3: i32|
+     -> i64 { 0 });
+    stub!(linker, "_live_on_message", |_caller: Caller<
+        '_,
+        WasmState,
+    >,
+                                       _a0: i32,
+                                       _a1: i32,
+                                       _a2: i32,
+                                       _a3: i32|
+     -> i64 { 0 });
+    stub!(linker, "_live_reconnect", |_caller: Caller<
+        '_,
+        WasmState,
+    >,
+                                      _a0: i32,
+                                      _a1: i32,
+                                      _a2: i64|
+     -> i64 { 0 });
+    stub!(linker, "_live_send", |_caller: Caller<'_, WasmState>,
+                                 _a0: i32,
+                                 _a1: i32,
+                                 _a2: i32,
+                                 _a3: i32|
+     -> i64 { 0 });
 
     // ===== category: memory (3 fns) =====
     stub!(linker, "_alloc_string", |_caller: Caller<'_, WasmState>,
@@ -272,6 +177,40 @@ pub fn register_browser_stubs(linker: &mut Linker<WasmState>) -> RuntimeResult<(
                                    _a0: i64,
                                    _a1: i64,
                                    _a2: i64|
+     -> i64 { 0 });
+
+    // ===== category: stream (5 fns) =====
+    stub!(linker, "_stream_close", |_caller: Caller<'_, WasmState>,
+                                    _a0: i32,
+                                    _a1: i32|
+     -> i64 { 0 });
+    stub!(linker, "_stream_is_open", |_caller: Caller<
+        '_,
+        WasmState,
+    >,
+                                      _a0: i32,
+                                      _a1: i32|
+     -> i64 { 0 });
+    stub!(linker, "_stream_on", |_caller: Caller<'_, WasmState>,
+                                 _a0: i32,
+                                 _a1: i32,
+                                 _a2: i32,
+                                 _a3: i32,
+                                 _a4: i32,
+                                 _a5: i32|
+     -> i64 { 0 });
+    stub!(linker, "_stream_on_message", |_caller: Caller<
+        '_,
+        WasmState,
+    >,
+                                         _a0: i32,
+                                         _a1: i32,
+                                         _a2: i32,
+                                         _a3: i32|
+     -> i64 { 0 });
+    stub!(linker, "_stream_open", |_caller: Caller<'_, WasmState>,
+                                   _a0: i32,
+                                   _a1: i32|
      -> i64 { 0 });
 
     // ===== category: string (2 fns) =====

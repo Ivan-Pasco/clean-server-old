@@ -252,18 +252,20 @@ fn api_stubs_match_registry_signatures() {
     );
 }
 
-/// The frame.client `live.*` (WebSocket) and `feed.*` (SSE) bridges are
-/// browser-hosted plugin bridges too: the compiler emits `integer` as `i64`
-/// for them (`live.send(connId, msg)` imports `(i64, i32, i32) -> i64`), so
-/// the server stubs must use the same signature or a module that contains a
-/// `live.*` / `feed.*` call fails to instantiate on the server.
+/// The frame.client `live.*` (WebSocket) and `stream.*` (event stream)
+/// bridges are browser-hosted plugin bridges too: the compiler emits
+/// `integer` as `i64` for them (`live.reconnect(url, ms)` imports
+/// `(i32, i32, i64) -> i64`), so the server stubs must use the same
+/// signature or a module that contains a `live.*` / `stream.*` call fails
+/// to instantiate on the server.
 #[test]
-fn live_and_feed_stubs_match_registry_signatures() {
+fn live_and_stream_stubs_match_registry_signatures() {
+    // Updated: convergence decision client slice 5.6 — `_feed_*` became `_stream_*`
     let mut mismatched = stub_signature_mismatches("_live_");
-    mismatched.extend(stub_signature_mismatches("_feed_"));
+    mismatched.extend(stub_signature_mismatches("_stream_"));
     assert!(
         mismatched.is_empty(),
-        "{} _live_*/_feed_* stub(s) do not match function-registry.toml:\n{}",
+        "{} _live_*/_stream_* stub(s) do not match function-registry.toml:\n{}",
         mismatched.len(),
         mismatched.join("\n")
     );

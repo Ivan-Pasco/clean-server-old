@@ -7,13 +7,18 @@ Pulls signatures directly from function-registry.toml. Re-run when new
 browser-only Layer 2 functions are added.
 
 Usage:
-    python3 tools/gen_browser_stubs.py > src/bridge_browser_stubs.rs
+    python3 tools/gen_browser_stubs.py [registry.toml] > src/bridge_browser_stubs.rs
     cargo fmt
 
 The list of names to stub is intentionally hard-coded here so that:
 1. The script is deterministic (does not silently expand its scope).
 2. New stubs are an explicit code change rather than the script picking
    them up automatically — the developer reviews each addition.
+
+Functions whose hosts are ["browser", "server"] (frame.client api, live and
+stream) are stubbed too: the name list, not the hosts field, decides. The
+zero answer is deliberate: frame.client raises "<name> runs in the browser
+only" on 0.
 
 When the function-registry adds a new browser-only Layer 2 function whose
 canonical name is not yet in the server linker, append it to MISSING and
@@ -24,8 +29,11 @@ import tomllib
 from pathlib import Path
 
 # <repo>/tools/gen_browser_stubs.py -> <repo>/../foundation/spec/platform
+# An explicit registry path may be given as the first argument.
 REGISTRY = (
-    Path(__file__).resolve().parents[1].parent
+    Path(sys.argv[1])
+    if len(sys.argv) > 1
+    else Path(__file__).resolve().parents[1].parent
     / "foundation/spec/platform/function-registry.toml"
 )
 
@@ -34,12 +42,12 @@ REGISTRY = (
 
 MISSING = sorted([
     "_alloc_string",
-    "_api_auth","_api_body","_api_clearAuth","_api_delete","_api_get","_api_header","_api_json",
-    "_api_ok","_api_patch","_api_post","_api_put","_api_responseHeader","_api_status","_api_submit","_api_timeout",
+    "_api_error","_api_ok","_api_request","_api_responseHeader","_api_send_files",
+    "_api_status","_api_text",
     "_assert","_console_info",
-    "_feed_close","_feed_connId","_feed_data","_feed_eventType","_feed_lastId","_feed_on","_feed_open",
-    "_live_close","_live_closeCode","_live_closeReason","_live_connId","_live_error","_live_message",
-    "_live_open","_live_send","_live_state",
+    "_live_connect","_live_disconnect","_live_is_connected","_live_on_close","_live_on_message",
+    "_live_reconnect","_live_send",
+    "_stream_close","_stream_is_open","_stream_on","_stream_on_message","_stream_open",
     "_log_debug","_log_error","_log_info","_log_warn",
     "_memory_copy","_memory_fill",
     "_panic",
