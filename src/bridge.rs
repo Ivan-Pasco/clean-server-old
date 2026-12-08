@@ -6625,44 +6625,81 @@ fn register_jobs_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()> 
     });
 
     // -----------------------------------------------------------------------
-    // _job_retry_after — request retry after a custom delay (overrides backoff)
+    // _job_scheduled_at — Unix seconds the running job was first scheduled for
+    // (the enqueue time, or the time given to enqueueAt; the same on every
+    // retry), the firing minute inside a schedule body, 0 elsewhere (JOB-07)
+    // Signature: () -> i64
+    // -----------------------------------------------------------------------
+    register_bridge_fn!(linker, "_job_scheduled_at", |_caller: Caller<
+        '_,
+        WasmState,
+    >|
+     -> i64 {
+        jobs::current_job_scheduled_at()
+    });
+
+    // -----------------------------------------------------------------------
+    // _job_retry_after — the outcome "retry after N seconds" (JOB-08, JOB-09)
     // Signature: (delaySeconds: i64) -> void
+    //
+    // Inside a job handler the call records the outcome and ends the handler at
+    // once (the host function returns an error, so wasmtime stops the handler).
+    // Outside a job it warns and returns.
     // -----------------------------------------------------------------------
-    register_bridge_fn!(
-        linker,
-        "_job_retry_after",
-        |_caller: Caller<'_, WasmState>, delay_seconds: i64| {
-            let ms = jobs::seconds_to_ms(delay_seconds as f64);
-            jobs::request_retry_after_ms(i64::try_from(ms).unwrap_or(i64::MAX));
+    register_bridge_fn!(linker, "_job_retry_after", |_caller: Caller<
+        '_,
+        WasmState,
+    >,
+                                                     delay_seconds: i64|
+     -> wasmtime::Result<()> {
+        if !jobs::in_job_handler() {
+            warn!("_job_retry_after called outside a job handler; ignored");
+            return Ok(());
         }
-    );
+        let ms = jobs::seconds_to_ms(delay_seconds as f64);
+        jobs::request_retry_after_ms(i64::try_from(ms).unwrap_or(i64::MAX));
+        Err(wasmtime::Error::new(jobs::JobHandlerStop))
+    });
 
     // -----------------------------------------------------------------------
-    // _job_fail — explicitly fail this job (no more retries)
+    // _job_fail — fail this job at once, no more retries (JOB-08)
     // Signature: (reason_ptr, reason_len) -> void
+    // Ends the handler inside a job; warns and returns outside a job.
     // -----------------------------------------------------------------------
-    register_bridge_fn!(
-        linker,
-        "_job_fail",
-        |mut caller: Caller<'_, WasmState>, reason_ptr: i32, reason_len: i32| {
-            let reason = read_raw_string(&mut caller, reason_ptr, reason_len)
-                .unwrap_or_else(|| "unknown".to_string());
-            jobs::mark_explicit_fail(reason);
+    register_bridge_fn!(linker, "_job_fail", |mut caller: Caller<'_, WasmState>,
+                                              reason_ptr: i32,
+                                              reason_len: i32|
+     -> wasmtime::Result<()> {
+        if !jobs::in_job_handler() {
+            warn!("_job_fail called outside a job handler; ignored");
+            return Ok(());
         }
-    );
+        let reason = read_raw_string(&mut caller, reason_ptr, reason_len)
+            .unwrap_or_else(|| "unknown".to_string());
+        jobs::mark_explicit_fail(reason);
+        Err(wasmtime::Error::new(jobs::JobHandlerStop))
+    });
 
     // -----------------------------------------------------------------------
-    // _job_succeed — explicitly mark the job as succeeded with a result
+    // _job_succeed — finish this job at once with a result (JOB-08)
     // Signature: (result_ptr, result_len) -> void
+    // Ends the handler inside a job; warns and returns outside a job.
     // -----------------------------------------------------------------------
-    register_bridge_fn!(
-        linker,
-        "_job_succeed",
-        |mut caller: Caller<'_, WasmState>, result_ptr: i32, result_len: i32| {
-            let result = read_raw_string(&mut caller, result_ptr, result_len).unwrap_or_default();
-            jobs::mark_explicit_succeed(result);
+    register_bridge_fn!(linker, "_job_succeed", |mut caller: Caller<
+        '_,
+        WasmState,
+    >,
+                                                 result_ptr: i32,
+                                                 result_len: i32|
+     -> wasmtime::Result<()> {
+        if !jobs::in_job_handler() {
+            warn!("_job_succeed called outside a job handler; ignored");
+            return Ok(());
         }
-    );
+        let result = read_raw_string(&mut caller, result_ptr, result_len).unwrap_or_default();
+        jobs::mark_explicit_succeed(result);
+        Err(wasmtime::Error::new(jobs::JobHandlerStop))
+    });
 
     // -----------------------------------------------------------------------
     // _schedule_cron — register a cron-scheduled handler (no dot alias)
@@ -7320,6 +7357,7 @@ fn register_dot_aliases(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
         ("_job_current_id", "job.currentId"),
         ("_job_current_args", "job.currentArgs"),
         ("_job_current_attempt", "job.currentAttempt"),
+        ("_job_scheduled_at", "job.scheduledAt"),
         ("_job_retry_after", "job.retryAfter"),
         // Jobs — spec-defined aliases that differ from the auto-derived job.* forms.
         // register_bridge_fn! already creates: job.enqueue, job.enqueue_at, job.cancel,

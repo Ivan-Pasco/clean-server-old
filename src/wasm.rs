@@ -1574,7 +1574,16 @@ impl WasmInstance {
         // or () -> i64 (integer); the return value is discarded.
         reset_raised_error(&mut store, &instance);
         if let Some(outcome) = call_export_discarding_result(&mut store, &instance, handler_name) {
-            outcome.map_err(job_error)?;
+            if let Err(e) = outcome {
+                // `_job_fail`, `_job_succeed` and `_job_retry_after` end the
+                // handler on purpose; the outcome is already recorded, so this
+                // stop is neither an error nor a trap to log (JOB-08).
+                if e.downcast_ref::<crate::jobs::JobHandlerStop>().is_some() {
+                    tracing::debug!("Job handler {} ended by its outcome call", handler_name);
+                    return Ok(());
+                }
+                return Err(job_error(e));
+            }
             run_async_tasks(&mut store, &instance);
             return Ok(());
         }

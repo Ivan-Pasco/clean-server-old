@@ -127,7 +127,9 @@ jobs:
           - password_hash_bridge_test
           - jobs_cancel_bridge_test
           - jobs_worker_test
+          - jobs_outcome_test
           - storage_write_cap_test
+          - storage_errors_test
           - req_ip_bridge_test
           - integer_i64_abi_test
           - library_bridges_test

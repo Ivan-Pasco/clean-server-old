@@ -55,7 +55,9 @@ TIER2_FILES=(
   password_hash_bridge_test.rs
   jobs_cancel_bridge_test.rs
   jobs_worker_test.rs
+  jobs_outcome_test.rs
   storage_write_cap_test.rs
+  storage_errors_test.rs
   req_ip_bridge_test.rs
   integer_i64_abi_test.rs
   library_bridges_test.rs

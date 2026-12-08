@@ -116,7 +116,7 @@ curl http://localhost:3000/health
 
 ## Host Bridge Capabilities
 
-Clean Server registers **476 host bridge functions** against the WASM `env`
+Clean Server registers **478 host bridge functions** against the WASM `env`
 linker, split across two layers:
 
 - **Layer 2 — portable (`host-bridge/src/wasm_linker/`)** — 308 functions
@@ -140,7 +140,7 @@ and `register_bridge_fn!` on the current source; treat as rough):
 | `db.*` | 19 | SQL query/exec, transactions, connection state |
 | `time.*` | 16 | Epoch, ISO, timezone offsets, sleep |
 | `crypto.*` | 16 | Hashing, HMAC, UUID, random, JWT helpers |
-| `file.*` / `fs.*` | 16 | File I/O, incl. opaque byte-handle bridges |
+| `file.*` / `fs.*` | 17 | File I/O, incl. storage bridges (`_fs_write_bytes`, `_fs_read_bytes`, `_fs_exists`, `_fs_delete`, `_fs_last_error`) |
 | `print*` / `console.*` | 11 | Stdout formatting for primitives |
 | `env.*` | 7 | Environment variables, `NODE_ENV` |
 | `input.*` | 5 | Stdin readers (for CLI/test entry points) |
@@ -158,7 +158,7 @@ and `register_bridge_fn!` on the current source; treat as rough):
 | `_ui_*` | 19 | Server-side UI: component HTML registration, page rendering, layouts, patches, iframe messaging |
 | `_auth_*` | 16 | Authentication guards, session roles, user identity, password-reset tokens |
 | `_session_*` | 15 | Session lifecycle: create/extend/destroy/claim, CSRF, key/value store |
-| `_job_*` | 12 | Background jobs: enqueue, cancel, register, retry, status, results |
+| `_job_*` | 13 | Background jobs: enqueue, cancel, register, retry, status, results, scheduled-at |
 | `_i18n_*` | 8 | Locale, translation lookup, currency/date/number formatting |
 | `_ws_*` | 8 | WebSocket lifecycle, send, broadcast, room membership |
 | `_mcp_*` | 7 | Model Context Protocol transport (stdio + HTTP + SSE) |

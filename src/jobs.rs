@@ -68,6 +68,37 @@ tokio::task_local! {
 
     /// Result JSON when `_job_succeed` was called; None if not called.
     pub static JOB_EXPLICIT_SUCCEED: std::cell::RefCell<Option<String>>;
+
+    /// Unix seconds the running job was first scheduled for (JOB-07), or the
+    /// firing minute of the running schedule body. Unset elsewhere.
+    pub static JOB_SCHEDULED_AT: i64;
+}
+
+/// The error a host function returns to end a job handler at once
+/// (`_job_fail`, `_job_succeed`, `_job_retry_after`, JOB-08). The outcome is
+/// recorded in the task-locals before it is returned; the stop is not a
+/// failure and is never logged as one.
+#[derive(Debug)]
+pub struct JobHandlerStop;
+
+impl std::fmt::Display for JobHandlerStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("job handler ended by its own outcome call")
+    }
+}
+
+impl std::error::Error for JobHandlerStop {}
+
+/// True when called from inside a job handler (the job task-locals are set).
+/// Endpoints and schedule bodies are not job handlers.
+pub fn in_job_handler() -> bool {
+    JOB_CURRENT_ID.try_with(|_| ()).is_ok()
+}
+
+/// Unix seconds the current job was first scheduled for, or the firing minute
+/// inside a schedule body. 0 elsewhere (JOB-07).
+pub fn current_job_scheduled_at() -> i64 {
+    JOB_SCHEDULED_AT.try_with(|t| *t).unwrap_or(0)
 }
 
 /// Retrieve the current job ID from task-local storage.
@@ -244,8 +275,12 @@ pub struct JobRecord {
     pub queue: String,
     /// The WASM handler export name.
     pub handler: String,
-    /// When the job should next run (Unix ms).
+    /// When the job should next run (Unix ms). Moves on every retry.
     pub scheduled_at: u64,
+    /// When the job was first scheduled to run (Unix ms): the enqueue time, or
+    /// the time given to `enqueueAt`. Never changes, so every retry sees the
+    /// same `_job_scheduled_at` (JOB-07).
+    pub run_at: u64,
     /// When this record was created (Unix ms).
     pub created_at: u64,
     /// When this record was last updated (Unix ms).
@@ -303,11 +338,24 @@ pub async fn ensure_jobs_table(pool: &sqlx::SqlitePool) -> anyhow::Result<()> {
             result_json     TEXT,
             error_message   TEXT,
             queue           TEXT NOT NULL DEFAULT 'default',
-            created_at_ms   INTEGER NOT NULL
+            created_at_ms   INTEGER NOT NULL,
+            run_at_ms       INTEGER
         )",
     )
     .execute(pool)
     .await?;
+
+    // Tables created before JOB-07 lack run_at_ms; rows without it fall back
+    // to scheduled_at_ms when they are read back.
+    let columns: Vec<(i64, String, String, i64, Option<String>, i64)> =
+        sqlx::query_as("PRAGMA table_info(__clean_jobs)")
+            .fetch_all(pool)
+            .await?;
+    if !columns.iter().any(|c| c.1 == "run_at_ms") {
+        sqlx::query("ALTER TABLE __clean_jobs ADD COLUMN run_at_ms INTEGER")
+            .execute(pool)
+            .await?;
+    }
 
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_jobs_status_scheduled
@@ -324,8 +372,8 @@ async fn db_insert_job(pool: &sqlx::SqlitePool, r: &JobRecord) -> anyhow::Result
     sqlx::query(
         "INSERT INTO __clean_jobs
             (id, name, args_json, status, attempt, scheduled_at_ms, started_at_ms,
-             finished_at_ms, result_json, error_message, queue, created_at_ms)
-         VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?)",
+             finished_at_ms, result_json, error_message, queue, created_at_ms, run_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?, ?)",
     )
     .bind(&r.id)
     .bind(&r.name)
@@ -335,6 +383,7 @@ async fn db_insert_job(pool: &sqlx::SqlitePool, r: &JobRecord) -> anyhow::Result
     .bind(r.scheduled_at as i64)
     .bind(&r.queue)
     .bind(r.created_at as i64)
+    .bind(r.run_at as i64)
     .execute(pool)
     .await?;
     Ok(())
@@ -523,10 +572,12 @@ async fn recover_from_disk(state: &SharedJobsState, pool: &sqlx::SqlitePool) {
             Option<String>,
             String,
             i64,
+            i64,
         ),
     >(
         "SELECT id, name, args_json, status, attempt, scheduled_at_ms,
-                result_json, error_message, queue, created_at_ms
+                result_json, error_message, queue, created_at_ms,
+                COALESCE(run_at_ms, scheduled_at_ms)
          FROM __clean_jobs
          WHERE status IN ('pending', 'running')",
     )
@@ -556,6 +607,7 @@ async fn recover_from_disk(state: &SharedJobsState, pool: &sqlx::SqlitePool) {
         error_msg,
         queue,
         created_at_ms,
+        run_at_ms,
     ) in rows
     {
         let was_running = status_str == "running";
@@ -579,6 +631,7 @@ async fn recover_from_disk(state: &SharedJobsState, pool: &sqlx::SqlitePool) {
             queue,
             handler: String::new(), // handler is resolved from the registered config at dispatch time
             scheduled_at: scheduled_at_ms as u64,
+            run_at: run_at_ms as u64,
             created_at: created_at_ms as u64,
             updated_at: now_ms(),
             finished_at: None,
@@ -734,6 +787,7 @@ pub async fn enqueue_job_at(
             queue: config.queue,
             handler: config.handler,
             scheduled_at: run_at_ms,
+            run_at: run_at_ms,
             created_at: ts,
             updated_at: ts,
             finished_at: None,
@@ -955,6 +1009,9 @@ fn is_valid_cron(expr: &str) -> bool {
 /// fires).
 struct CronField {
     values: Vec<u32>,
+    /// The field text does not start with `*`: the field restricts the day.
+    /// Only the day-of-month and day-of-week fields use it (JOB-F6).
+    restricted: bool,
 }
 
 impl CronField {
@@ -999,7 +1056,10 @@ impl CronField {
         }
         values.sort_unstable();
         values.dedup();
-        Some(CronField { values })
+        Some(CronField {
+            values,
+            restricted: !text.starts_with('*'),
+        })
     }
 }
 
@@ -1076,6 +1136,21 @@ struct CronFields {
     dow: CronField,    // 0–6 (Sunday=0)
 }
 
+impl CronFields {
+    /// Classic cron day rule: when both the day-of-month and the day-of-week
+    /// fields are restricted, a day matches when EITHER matches; otherwise
+    /// both must match (an unrestricted field matches every day anyway).
+    fn day_matches(&self, day_of_month: u32, weekday_from_sunday: u32) -> bool {
+        let dom = self.dom.matches(day_of_month);
+        let dow = self.dow.matches(weekday_from_sunday);
+        if self.dom.restricted && self.dow.restricted {
+            dom || dow
+        } else {
+            dom && dow
+        }
+    }
+}
+
 fn parse_cron_fields(expr: &str) -> Option<CronFields> {
     let parts: Vec<&str> = expr.split_whitespace().collect();
     if parts.len() != 5 {
@@ -1106,11 +1181,8 @@ pub fn next_cron_time(
     for _ in 0..(366 * 24 * 60) {
         if fields.minute.matches(candidate.minute())
             && fields.hour.matches(candidate.hour())
-            && fields.dom.matches(candidate.day())
             && fields.month.matches(candidate.month())
-            && fields
-                .dow
-                .matches(candidate.weekday().num_days_from_sunday())
+            && fields.day_matches(candidate.day(), candidate.weekday().num_days_from_sunday())
         {
             return Some(candidate);
         }
@@ -1315,46 +1387,54 @@ async fn run_job(state: &SharedJobsState, wasm: &Arc<WasmInstance>, job: JobReco
     let job_id_clone = job.id.clone();
     let job_args_clone = job.args.clone();
     let attempt_i32 = attempt as i32;
+    let scheduled_at_secs = (job.run_at / 1000) as i64;
 
     let call_result = tokio::task::spawn_blocking(move || {
-        JOB_CURRENT_ID.sync_scope(job_id_clone, || {
-            JOB_CURRENT_ARGS.sync_scope(job_args_clone, || {
-                JOB_CURRENT_ATTEMPT.sync_scope(attempt_i32, || {
-                    JOB_RETRY_OVERRIDE_MS.sync_scope(std::cell::Cell::new(-1i64), || {
-                        JOB_EXPLICIT_FAIL.sync_scope(std::cell::RefCell::new(None), || {
-                            JOB_EXPLICIT_SUCCEED.sync_scope(std::cell::RefCell::new(None), || {
-                                let req = RequestContext {
-                                    method: "JOB".to_string(),
-                                    path: String::new(),
-                                    headers: Vec::new(),
-                                    body: String::new(),
-                                    body_bytes: None,
-                                    params: std::collections::HashMap::new(),
-                                    query: std::collections::HashMap::new(),
-                                    peer_addr: None,
-                                };
-                                let handler_result = wasm_clone.call_handler_job_with_timeout(
-                                    &handler_name,
-                                    req,
-                                    None,
-                                    timeout_ms,
-                                );
+        JOB_SCHEDULED_AT.sync_scope(scheduled_at_secs, || {
+            JOB_CURRENT_ID.sync_scope(job_id_clone, || {
+                JOB_CURRENT_ARGS.sync_scope(job_args_clone, || {
+                    JOB_CURRENT_ATTEMPT.sync_scope(attempt_i32, || {
+                        JOB_RETRY_OVERRIDE_MS.sync_scope(std::cell::Cell::new(-1i64), || {
+                            JOB_EXPLICIT_FAIL.sync_scope(std::cell::RefCell::new(None), || {
+                                JOB_EXPLICIT_SUCCEED.sync_scope(
+                                    std::cell::RefCell::new(None),
+                                    || {
+                                        let req = RequestContext {
+                                            method: "JOB".to_string(),
+                                            path: String::new(),
+                                            headers: Vec::new(),
+                                            body: String::new(),
+                                            body_bytes: None,
+                                            params: std::collections::HashMap::new(),
+                                            query: std::collections::HashMap::new(),
+                                            peer_addr: None,
+                                        };
+                                        let handler_result = wasm_clone
+                                            .call_handler_job_with_timeout(
+                                                &handler_name,
+                                                req,
+                                                None,
+                                                timeout_ms,
+                                            );
 
-                                let retry_override =
-                                    JOB_RETRY_OVERRIDE_MS.try_with(|c| c.get()).unwrap_or(-1);
-                                let explicit_fail = JOB_EXPLICIT_FAIL
-                                    .try_with(|r| r.borrow().clone())
-                                    .unwrap_or(None);
-                                let explicit_succeed = JOB_EXPLICIT_SUCCEED
-                                    .try_with(|r| r.borrow().clone())
-                                    .unwrap_or(None);
+                                        let retry_override = JOB_RETRY_OVERRIDE_MS
+                                            .try_with(|c| c.get())
+                                            .unwrap_or(-1);
+                                        let explicit_fail = JOB_EXPLICIT_FAIL
+                                            .try_with(|r| r.borrow().clone())
+                                            .unwrap_or(None);
+                                        let explicit_succeed = JOB_EXPLICIT_SUCCEED
+                                            .try_with(|r| r.borrow().clone())
+                                            .unwrap_or(None);
 
-                                JobOutcome {
-                                    handler_result,
-                                    retry_override_ms: retry_override,
-                                    explicit_fail,
-                                    explicit_succeed,
-                                }
+                                        JobOutcome {
+                                            handler_result,
+                                            retry_override_ms: retry_override,
+                                            explicit_fail,
+                                            explicit_succeed,
+                                        }
+                                    },
+                                )
                             })
                         })
                     })
@@ -1380,7 +1460,8 @@ async fn run_job(state: &SharedJobsState, wasm: &Arc<WasmInstance>, job: JobReco
 struct JobOutcome {
     /// What the WASM handler returned.
     handler_result: Result<(), crate::error::RuntimeError>,
-    /// Milliseconds requested by `_job_retry_after` (-1 = not set).
+    /// Milliseconds requested by `_job_retry_after` (-1 = not set). Setting it
+    /// is the outcome "retry after N" (JOB-09).
     retry_override_ms: i64,
     /// Reason if `_job_fail` was called.
     explicit_fail: Option<String>,
@@ -1442,6 +1523,13 @@ async fn apply_outcome(
         return;
     }
 
+    // _job_retry_after: the attempt ends and the job goes back to pending at
+    // now + N (overriding backoff), or fails when no attempt is left.
+    if outcome.retry_override_ms >= 0 {
+        apply_retry_after(state, job, attempt, outcome.retry_override_ms as u64).await;
+        return;
+    }
+
     match outcome.handler_result {
         Ok(()) => {
             let (updated, pool) = {
@@ -1462,14 +1550,7 @@ async fn apply_outcome(
             }
         }
         Err(e) => {
-            apply_failure_with_retry_override(
-                state,
-                job,
-                attempt,
-                e.to_string(),
-                outcome.retry_override_ms,
-            )
-            .await;
+            apply_failure(state, job, attempt, e.to_string()).await;
         }
     }
 }
@@ -1492,75 +1573,92 @@ async fn persist_and_evict(state: &SharedJobsState, pool: &sqlx::SqlitePool, rec
 
 /// Apply failure logic: retry if attempts remain, otherwise mark permanently failed.
 async fn apply_failure(state: &SharedJobsState, job: &JobRecord, attempt: u32, err_msg: String) {
-    apply_failure_with_retry_override(state, job, attempt, err_msg, -1).await;
+    if attempt < job.max_attempts {
+        let next_delay = job.backoff.compute_delay(job.delay_ms, attempt);
+        reschedule_pending(state, job, attempt, next_delay, err_msg).await;
+    } else {
+        fail_permanently(state, job, attempt, err_msg).await;
+    }
 }
 
-async fn apply_failure_with_retry_override(
+/// The outcome of `_job_retry_after(seconds)` (JOB-09): back to pending at
+/// now + `delay_ms` while attempts remain, otherwise failed.
+async fn apply_retry_after(state: &SharedJobsState, job: &JobRecord, attempt: u32, delay_ms: u64) {
+    if attempt < job.max_attempts {
+        let reason = format!("retry requested after {} ms", delay_ms);
+        reschedule_pending(state, job, attempt, delay_ms, reason).await;
+    } else {
+        let reason = format!(
+            "job.retryAfter on the last attempt ({} of {})",
+            attempt, job.max_attempts
+        );
+        fail_permanently(state, job, attempt, reason).await;
+    }
+}
+
+/// Put the job back to pending, due `next_delay` ms from now. `run_at` stays
+/// the original schedule time.
+async fn reschedule_pending(
     state: &SharedJobsState,
     job: &JobRecord,
     attempt: u32,
+    next_delay: u64,
     err_msg: String,
-    retry_override_ms: i64,
 ) {
-    if attempt < job.max_attempts {
-        let next_delay = if retry_override_ms >= 0 {
-            retry_override_ms as u64
+    let next_scheduled = now_ms() + next_delay;
+
+    let (updated, pool) = {
+        let mut store = state.lock().await;
+        let pool = store.sqlite_pool.clone();
+        if let Some(r) = store.records.get_mut(&job.id) {
+            r.status = JobStatus::Pending;
+            r.scheduled_at = next_scheduled;
+            r.error = Some(err_msg.clone());
+            r.updated_at = now_ms();
+            (Some(r.clone()), pool)
         } else {
-            job.backoff.compute_delay(job.delay_ms, attempt)
-        };
+            (None, pool)
+        }
+    };
 
-        let next_scheduled = now_ms() + next_delay;
+    warn!(
+        "job {}: attempt {} ended, retry in {}ms: {}",
+        job.id, attempt, next_delay, err_msg
+    );
 
-        let (updated, pool) = {
-            let mut store = state.lock().await;
-            let pool = store.sqlite_pool.clone();
-            if let Some(r) = store.records.get_mut(&job.id) {
-                r.status = JobStatus::Pending;
-                r.scheduled_at = next_scheduled;
-                r.error = Some(err_msg.clone());
-                r.updated_at = now_ms();
-                (Some(r.clone()), pool)
-            } else {
-                (None, pool)
-            }
-        };
-
+    if let (Some(r), Some(p)) = (updated, pool)
+        && let Err(e) = db_update_job(&p, &r).await
+    {
         warn!(
-            "job {}: attempt {} failed, retry in {}ms: {}",
-            job.id, attempt, next_delay, err_msg
+            "jobs: failed to persist retry schedule for {}: {}",
+            job.id, e
         );
+    }
+}
 
-        if let (Some(r), Some(p)) = (updated, pool)
-            && let Err(e) = db_update_job(&p, &r).await
-        {
-            warn!(
-                "jobs: failed to persist retry schedule for {}: {}",
-                job.id, e
-            );
+/// Mark the job failed for good.
+async fn fail_permanently(state: &SharedJobsState, job: &JobRecord, attempt: u32, err_msg: String) {
+    let (updated, pool) = {
+        let mut store = state.lock().await;
+        let pool = store.sqlite_pool.clone();
+        if let Some(r) = store.records.get_mut(&job.id) {
+            r.status = JobStatus::Failed;
+            r.error = Some(err_msg.clone());
+            r.updated_at = now_ms();
+            r.finished_at = Some(now_ms());
+            (Some(r.clone()), pool)
+        } else {
+            (None, pool)
         }
-    } else {
-        let (updated, pool) = {
-            let mut store = state.lock().await;
-            let pool = store.sqlite_pool.clone();
-            if let Some(r) = store.records.get_mut(&job.id) {
-                r.status = JobStatus::Failed;
-                r.error = Some(err_msg.clone());
-                r.updated_at = now_ms();
-                r.finished_at = Some(now_ms());
-                (Some(r.clone()), pool)
-            } else {
-                (None, pool)
-            }
-        };
+    };
 
-        error!(
-            "job {}: permanently failed after {} attempt(s): {}",
-            job.id, attempt, err_msg
-        );
+    error!(
+        "job {}: permanently failed after {} attempt(s): {}",
+        job.id, attempt, err_msg
+    );
 
-        if let (Some(r), Some(p)) = (updated, pool) {
-            persist_and_evict(state, &p, r).await;
-        }
+    if let (Some(r), Some(p)) = (updated, pool) {
+        persist_and_evict(state, &p, r).await;
     }
 }
 
@@ -1680,18 +1778,21 @@ pub fn start_cron_scheduler(state: SharedJobsState, wasm: Arc<WasmInstance>) {
                         let h_name = sched.handler.clone();
                         let sched_name = sched.name.clone();
 
+                        let fired_secs = fire_at.timestamp();
                         let result = tokio::task::spawn_blocking(move || {
-                            let req = RequestContext {
-                                method: "CRON".to_string(),
-                                path: sched_name,
-                                headers: Vec::new(),
-                                body: String::new(),
-                                body_bytes: None,
-                                params: std::collections::HashMap::new(),
-                                query: std::collections::HashMap::new(),
-                                peer_addr: None,
-                            };
-                            wasm_fire.call_handler_job(&h_name, req, None)
+                            JOB_SCHEDULED_AT.sync_scope(fired_secs, || {
+                                let req = RequestContext {
+                                    method: "CRON".to_string(),
+                                    path: sched_name,
+                                    headers: Vec::new(),
+                                    body: String::new(),
+                                    body_bytes: None,
+                                    params: std::collections::HashMap::new(),
+                                    query: std::collections::HashMap::new(),
+                                    peer_addr: None,
+                                };
+                                wasm_fire.call_handler_job(&h_name, req, None)
+                            })
                         })
                         .await;
 
@@ -2076,5 +2177,222 @@ mod tests {
             Some(JobStatus::Cancelled)
         );
         assert_eq!(JobStatus::parse_status("unknown"), None);
+    }
+
+    // ---- JOB-F6 / JOB-17: day-of-month vs day-of-week ----
+
+    fn utc(y: i32, m: u32, d: u32, h: u32, mi: u32) -> chrono::DateTime<chrono::Utc> {
+        use chrono::TimeZone;
+        chrono::Utc.with_ymd_and_hms(y, m, d, h, mi, 0).unwrap()
+    }
+
+    /// Days of the given month (2027) on which `expr` fires at 00:00.
+    fn firing_days(expr: &str, month: u32) -> Vec<u32> {
+        use chrono::Datelike;
+        let mut days = Vec::new();
+        let mut t = utc(2027, month, 1, 0, 0) - chrono::Duration::minutes(1);
+        while let Some(next) = next_cron_time(expr, t) {
+            if next.month() != month {
+                break;
+            }
+            days.push(next.day());
+            t = next;
+        }
+        days
+    }
+
+    #[test]
+    fn cron_both_day_fields_restricted_match_either() {
+        // Feb 2027: the 1st is a Monday; Mondays are 1, 8, 15, 22.
+        assert_eq!(firing_days("0 0 1 * 1", 2), vec![1, 8, 15, 22]);
+        // Mar 2027: the 1st is a Monday too; the 1st also matches by date.
+        // Apr 2027: the 1st is a Thursday; Mondays 5, 12, 19, 26.
+        assert_eq!(firing_days("0 0 1 * 1", 4), vec![1, 5, 12, 19, 26]);
+    }
+
+    #[test]
+    fn cron_only_weekday_restricted_fires_on_those_weekdays() {
+        assert_eq!(firing_days("0 0 * * 1", 4), vec![5, 12, 19, 26]);
+    }
+
+    #[test]
+    fn cron_only_day_of_month_restricted_fires_on_that_day() {
+        assert_eq!(firing_days("0 0 1 * *", 4), vec![1]);
+    }
+
+    #[test]
+    fn cron_star_step_fields_are_unrestricted() {
+        // `*/2` starts with `*`: unrestricted, so the weekday must also match.
+        let both = firing_days("0 0 */2 * 1", 4);
+        assert!(both.iter().all(|d| [5, 12, 19, 26].contains(d)), "{both:?}");
+    }
+
+    // ---- JOB-07: scheduled-at task-local ----
+
+    #[test]
+    fn scheduled_at_is_zero_outside_and_scoped_inside() {
+        assert_eq!(current_job_scheduled_at(), 0);
+        let seen = JOB_SCHEDULED_AT.sync_scope(1_700_000_000, current_job_scheduled_at);
+        assert_eq!(seen, 1_700_000_000);
+        assert_eq!(current_job_scheduled_at(), 0);
+    }
+
+    #[test]
+    fn in_job_handler_is_true_only_with_the_job_scope() {
+        assert!(!in_job_handler());
+        // A schedule body sets only JOB_SCHEDULED_AT: still not a job.
+        assert!(!JOB_SCHEDULED_AT.sync_scope(5, in_job_handler));
+        assert!(JOB_CURRENT_ID.sync_scope("j1".to_string(), in_job_handler));
+    }
+
+    async fn pending_job(state: &SharedJobsState, max_attempts: u32, run_at: u64) -> JobRecord {
+        register_job(
+            state,
+            "t".to_string(),
+            "h".to_string(),
+            max_attempts,
+            BackoffStrategy::Fixed,
+            10,
+            0,
+            "default".to_string(),
+        )
+        .await;
+        let id = enqueue_job_at(state, "t".to_string(), "{}".to_string(), run_at).await;
+        let mut store = state.lock().await;
+        let r = store.records.get_mut(&id).unwrap();
+        r.status = JobStatus::Running;
+        r.attempt = 1;
+        r.clone()
+    }
+
+    fn outcome(retry_ms: i64, fail: Option<&str>, succeed: Option<&str>) -> JobOutcome {
+        JobOutcome {
+            handler_result: Ok(()),
+            retry_override_ms: retry_ms,
+            explicit_fail: fail.map(str::to_string),
+            explicit_succeed: succeed.map(str::to_string),
+        }
+    }
+
+    #[tokio::test]
+    async fn run_at_survives_retries_while_scheduled_at_moves() {
+        let state = create_shared_jobs_state();
+        let job = pending_job(&state, 3, 1_700_000_000_000).await;
+        apply_outcome(&state, &job, 1, outcome(60_000, None, None)).await;
+        let r = state.lock().await.records.get(&job.id).cloned().unwrap();
+        assert_eq!(r.status, JobStatus::Pending);
+        assert_eq!(r.run_at, 1_700_000_000_000);
+        assert!(r.scheduled_at > now_ms() + 50_000, "due about a minute out");
+
+        // A failure retry keeps run_at too.
+        {
+            let mut store = state.lock().await;
+            store.records.get_mut(&job.id).unwrap().status = JobStatus::Running;
+        }
+        apply_failure(&state, &job, 2, "boom".to_string()).await;
+        let r = state.lock().await.records.get(&job.id).cloned().unwrap();
+        assert_eq!(r.run_at, 1_700_000_000_000);
+    }
+
+    #[tokio::test]
+    async fn retry_after_on_the_last_attempt_fails_with_the_decided_text() {
+        let state = create_shared_jobs_state();
+        let job = pending_job(&state, 2, now_ms()).await;
+        // attempt == max_attempts: no attempt left; the record is evicted only
+        // when a pool exists, so read it back from the cache.
+        apply_outcome(&state, &job, 2, outcome(5_000, None, None)).await;
+        let r = state.lock().await.records.get(&job.id).cloned().unwrap();
+        assert_eq!(r.status, JobStatus::Failed);
+        assert_eq!(
+            r.error.as_deref(),
+            Some("job.retryAfter on the last attempt (2 of 2)")
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_after_with_attempts_left_overrides_backoff() {
+        let state = create_shared_jobs_state();
+        let job = pending_job(&state, 3, now_ms()).await;
+        let before = now_ms();
+        apply_outcome(&state, &job, 1, outcome(120_000, None, None)).await;
+        let r = state.lock().await.records.get(&job.id).cloned().unwrap();
+        assert_eq!(r.status, JobStatus::Pending);
+        assert!(r.scheduled_at >= before + 120_000);
+        assert!(r.scheduled_at <= now_ms() + 120_000);
+    }
+
+    #[tokio::test]
+    async fn explicit_succeed_and_fail_win_without_counting_a_failure() {
+        let state = create_shared_jobs_state();
+        let job = pending_job(&state, 3, now_ms()).await;
+        apply_outcome(&state, &job, 1, outcome(-1, None, Some("{\"n\":1}"))).await;
+        let r = state.lock().await.records.get(&job.id).cloned().unwrap();
+        assert_eq!(r.status, JobStatus::Succeeded);
+        assert_eq!(r.result.as_deref(), Some("{\"n\":1}"));
+
+        let job = pending_job(&state, 3, now_ms()).await;
+        apply_outcome(&state, &job, 1, outcome(-1, Some("bad input"), None)).await;
+        let r = state.lock().await.records.get(&job.id).cloned().unwrap();
+        assert_eq!(r.status, JobStatus::Failed, "no retry after _job_fail");
+        assert_eq!(r.error.as_deref(), Some("bad input"));
+    }
+
+    #[test]
+    fn job_handler_stop_is_a_distinct_error() {
+        let e = wasmtime::Error::new(JobHandlerStop);
+        assert!(e.downcast_ref::<JobHandlerStop>().is_some());
+    }
+
+    // ---- JOB-07: run_at_ms column ----
+
+    #[tokio::test]
+    async fn run_at_column_is_added_to_an_existing_table_and_read_back() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        // The table as older servers created it, without run_at_ms.
+        sqlx::query(
+            "CREATE TABLE __clean_jobs (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, args_json TEXT NOT NULL,
+                status TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 0,
+                scheduled_at_ms INTEGER NOT NULL, started_at_ms INTEGER,
+                finished_at_ms INTEGER, result_json TEXT, error_message TEXT,
+                queue TEXT NOT NULL DEFAULT 'default', created_at_ms INTEGER NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO __clean_jobs (id, name, args_json, status, attempt,
+                scheduled_at_ms, created_at_ms)
+             VALUES ('old', 'n', '{}', 'pending', 0, 1700000000000, 1700000000000)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        ensure_jobs_table(&pool).await.unwrap();
+        ensure_jobs_table(&pool).await.unwrap(); // idempotent
+
+        let state = create_shared_jobs_state();
+        recover_from_disk(&state, &pool).await;
+        let r = state.lock().await.records.get("old").cloned().unwrap();
+        assert_eq!(r.run_at, 1_700_000_000_000, "falls back to scheduled_at");
+
+        // A new row stores run_at_ms and recovery reads it back.
+        let rec = JobRecord {
+            id: "new".into(),
+            run_at: 1_800_000_000_000,
+            scheduled_at: 1_800_000_999_000,
+            ..r
+        };
+        db_insert_job(&pool, &rec).await.unwrap();
+        let state2 = create_shared_jobs_state();
+        recover_from_disk(&state2, &pool).await;
+        let r2 = state2.lock().await.records.get("new").cloned().unwrap();
+        assert_eq!(r2.run_at, 1_800_000_000_000);
+        assert_eq!(r2.scheduled_at, 1_800_000_999_000);
     }
 }

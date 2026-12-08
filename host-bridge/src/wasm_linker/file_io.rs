@@ -17,18 +17,106 @@ use base64::Engine as _;
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 use wasmtime::{Caller, Linker};
 
 /// `_fs_write_bytes` return codes (see foundation/spec/platform/HOST_BRIDGE.md).
 ///
-/// The registry declares `returns = "i32"`; values live in 0..=5.
+/// The registry declares `returns = "i32"`; values live in 0..=7. The frame.storage
+/// helper reads `_fs_last_error` right after the call to get the case and detail.
 const FS_WRITE_OK: i32 = 0;
 const FS_WRITE_ERR_PERMISSION: i32 = 1;
 const FS_WRITE_ERR_DISK_FULL: i32 = 2;
 const FS_WRITE_ERR_INVALID_PATH: i32 = 3;
 const FS_WRITE_ERR_PARENT_NOT_DIR: i32 = 4;
 const FS_WRITE_ERR_IO: i32 = 5;
+const FS_WRITE_ERR_UNAVAILABLE: i32 = 6;
+const FS_WRITE_ERR_TOO_LARGE: i32 = 7;
+
+/// Failure cases of the `_fs_*` storage bridges (decisions STO-02/06/07/09).
+/// The `Display` text is the exact case word the plugin raises.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FsCase {
+    InvalidPath,
+    NotFound,
+    TooLarge,
+    NotADirectory,
+    PermissionDenied,
+    NoSpace,
+    Unavailable,
+    Io,
+}
+
+impl FsCase {
+    fn word(self) -> &'static str {
+        match self {
+            FsCase::InvalidPath => "invalidPath",
+            FsCase::NotFound => "notFound",
+            FsCase::TooLarge => "tooLarge",
+            FsCase::NotADirectory => "notADirectory",
+            FsCase::PermissionDenied => "permissionDenied",
+            FsCase::NoSpace => "noSpace",
+            FsCase::Unavailable => "unavailable",
+            FsCase::Io => "io",
+        }
+    }
+}
+
+/// A storage failure: a case plus short human text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FsError {
+    case: FsCase,
+    detail: String,
+}
+
+impl FsError {
+    fn new(case: FsCase, detail: impl Into<String>) -> Self {
+        Self {
+            case,
+            detail: detail.into(),
+        }
+    }
+
+    /// `<case>: <detail>`, the text `_fs_last_error` returns.
+    fn text(&self) -> String {
+        format!("{}: {}", self.case.word(), self.detail)
+    }
+
+    /// The `_fs_write_bytes` i32 return code for this failure.
+    fn write_code(&self) -> i32 {
+        match self.case {
+            FsCase::PermissionDenied => FS_WRITE_ERR_PERMISSION,
+            FsCase::NoSpace => FS_WRITE_ERR_DISK_FULL,
+            FsCase::InvalidPath => FS_WRITE_ERR_INVALID_PATH,
+            FsCase::NotADirectory => FS_WRITE_ERR_PARENT_NOT_DIR,
+            FsCase::Unavailable => FS_WRITE_ERR_UNAVAILABLE,
+            FsCase::TooLarge => FS_WRITE_ERR_TOO_LARGE,
+            FsCase::Io | FsCase::NotFound => FS_WRITE_ERR_IO,
+        }
+    }
+}
+
+thread_local! {
+    /// Failure of the most recent `_fs_*` call on this thread ("" = it succeeded).
+    /// The plugin helper reads it synchronously right after the call, on the same
+    /// thread, so a thread-local is race free.
+    static FS_LAST_ERROR: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Reset the last-error slot; every `_fs_*` call starts with this.
+fn fs_error_reset() {
+    FS_LAST_ERROR.with(|e| e.borrow_mut().clear());
+}
+
+/// Record the failure of the current `_fs_*` call.
+fn fs_error_set(err: &FsError) {
+    FS_LAST_ERROR.with(|e| *e.borrow_mut() = err.text());
+}
+
+/// Current last-error text ("" when the last call succeeded).
+fn fs_error_get() -> String {
+    FS_LAST_ERROR.with(|e| e.borrow().clone())
+}
 
 /// Env var holding the per-call write-size cap in megabytes (STORAGE-H003).
 pub const STORAGE_MAX_WRITE_MB_ENV: &str = "FRAME_STORAGE_MAX_WRITE_MB";
@@ -50,37 +138,95 @@ pub fn storage_max_write_bytes() -> usize {
 /// Hard-blocked path prefixes — refused regardless of the storage root.
 const FS_WRITE_BLOCKED_PREFIXES: &[&str] = &["/proc", "/sys", "/dev"];
 
-/// Classify a `std::io::Error` into an `_fs_write_bytes` error code.
-fn classify_io_error(e: &std::io::Error) -> i32 {
+/// Classify a `std::io::Error` for `path` into a storage failure.
+fn classify_io_error(e: &std::io::Error, path: &str) -> FsError {
     use std::io::ErrorKind;
     match e.kind() {
-        ErrorKind::PermissionDenied => FS_WRITE_ERR_PERMISSION,
-        // ErrorKind::StorageFull is unstable; fall back to raw errno on unix.
+        ErrorKind::PermissionDenied => {
+            FsError::new(FsCase::PermissionDenied, format!("permission denied for {}", path))
+        }
+        ErrorKind::NotFound => FsError::new(FsCase::NotFound, format!("no file at {}", path)),
         _ => {
             #[cfg(unix)]
             {
-                if let Some(code) = e.raw_os_error() {
+                match e.raw_os_error() {
                     // ENOSPC = 28 on linux/macos.
-                    if code == 28 {
-                        return FS_WRITE_ERR_DISK_FULL;
+                    Some(28) => {
+                        return FsError::new(
+                            FsCase::NoSpace,
+                            format!("no space left on the device writing {}", path),
+                        )
                     }
+                    // ENOTDIR = 20: a parent of the path is a file.
+                    Some(20) => {
+                        return FsError::new(
+                            FsCase::NotADirectory,
+                            format!("a parent of {} is a file, not a folder", path),
+                        )
+                    }
+                    _ => {}
                 }
             }
-            FS_WRITE_ERR_IO
+            FsError::new(FsCase::Io, e.to_string())
         }
     }
 }
 
-/// Reject a path containing `..`, null bytes, or that resolves to a blocked
-/// system directory. Enforced BEFORE canonicalization so a symlink can't sneak
-/// a `..` past us.
-fn path_has_forbidden_syntax(path: &str) -> bool {
-    if path.contains('\0') {
+/// True when the error means "nothing is at this path" (missing, or a parent
+/// is a file so the path cannot exist).
+fn io_error_is_absent(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::NotFound {
         return true;
     }
-    Path::new(path)
+    #[cfg(unix)]
+    {
+        if e.raw_os_error() == Some(20) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Does `path` have a Windows prefix or a root, or start with a separator?
+fn path_is_absolute_like(path: &str) -> bool {
+    if path.starts_with('/') || path.starts_with('\\') {
+        return true;
+    }
+    let p = Path::new(path);
+    p.is_absolute()
+        || p.components()
+            .next()
+            .is_some_and(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+}
+
+/// Syntax checks run BEFORE canonicalization so a symlink can't sneak a `..`
+/// past us. Empty, absolute, `..` segment and NUL byte are `invalidPath`
+/// (logged SRV009).
+fn check_path_syntax(path: &str) -> Result<(), FsError> {
+    let reason = if path.is_empty() {
+        Some("empty path".to_string())
+    } else if path.contains('\0') {
+        Some("path contains a NUL byte".to_string())
+    } else if path_is_absolute_like(path) {
+        Some(format!(
+            "absolute path {} (paths are relative to the storage root)",
+            path
+        ))
+    } else if Path::new(path)
         .components()
         .any(|c| matches!(c, Component::ParentDir))
+    {
+        Some(format!("path {} contains a '..' segment", path))
+    } else {
+        None
+    };
+    match reason {
+        Some(r) => {
+            warn!("SRV009: storage path refused: {}", r.replace('\0', "\\0"));
+            Err(FsError::new(FsCase::InvalidPath, r.replace('\0', "\\0")))
+        }
+        None => Ok(()),
+    }
 }
 
 fn under_blocked_system_prefix(path: &Path) -> bool {
@@ -97,8 +243,7 @@ const STORAGE_ROOT_ENV: &str = "FRAME_STORAGE_ROOT";
 const LEGACY_STORAGE_ROOT_ENV: &str = "CLEAN_FS_WRITE_ROOT";
 
 /// Resolve the storage root: `FRAME_STORAGE_ROOT`, else `CLEAN_FS_WRITE_ROOT`.
-/// Returns `None` when neither is set (or both are empty) — that means "no
-/// writable paths".
+/// Returns `None` when neither is set (or both are empty).
 fn fs_write_root() -> Option<PathBuf> {
     [STORAGE_ROOT_ENV, LEGACY_STORAGE_ROOT_ENV]
         .iter()
@@ -139,52 +284,62 @@ fn canonicalize_lenient(p: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Validate `path` against the allowlist and blocked prefixes. On success
-/// returns the canonicalized target path. On failure returns the appropriate
-/// error code.
-fn resolve_allowlisted_path(path: &str) -> Result<PathBuf, i32> {
-    if path.is_empty() || path_has_forbidden_syntax(path) {
-        return Err(FS_WRITE_ERR_INVALID_PATH);
-    }
+/// Validate `path` (relative to the storage root) and return the canonical
+/// target. Failures: `invalidPath` (syntax SRV009, escape SRV010) and
+/// `unavailable` (no root configured, or the root cannot be used).
+fn resolve_allowlisted_path(path: &str) -> Result<PathBuf, FsError> {
+    check_path_syntax(path)?;
 
-    let root = fs_write_root().ok_or(FS_WRITE_ERR_INVALID_PATH)?;
-    let canonical_root = root.canonicalize().map_err(|_| FS_WRITE_ERR_INVALID_PATH)?;
+    let root = fs_write_root().ok_or_else(|| {
+        FsError::new(
+            FsCase::Unavailable,
+            "no storage root configured (set FRAME_STORAGE_ROOT)",
+        )
+    })?;
+    let canonical_root = root.canonicalize().map_err(|e| {
+        FsError::new(
+            FsCase::Unavailable,
+            format!("storage root {} cannot be used: {}", root.display(), e),
+        )
+    })?;
 
-    // Relative paths are resolved against the storage root (STORAGE-H001),
-    // never against the process working directory. Absolute paths are
-    // accepted only when they already lie inside the root.
-    let requested = Path::new(path);
-    let requested = if requested.is_absolute() {
-        requested.to_path_buf()
-    } else {
-        canonical_root.join(requested)
-    };
-    let canonical_target = canonicalize_lenient(&requested).ok_or(FS_WRITE_ERR_INVALID_PATH)?;
+    // Paths resolve against the storage root (STORAGE-H001), never against the
+    // process working directory. Absolute paths never get here (STO-04).
+    let requested = canonical_root.join(path);
+    let canonical_target = canonicalize_lenient(&requested)
+        .ok_or_else(|| FsError::new(FsCase::Io, format!("cannot resolve {}", path)))?;
 
-    if !canonical_target.starts_with(&canonical_root) {
-        return Err(FS_WRITE_ERR_INVALID_PATH);
-    }
-    if under_blocked_system_prefix(&canonical_target) {
-        return Err(FS_WRITE_ERR_INVALID_PATH);
+    if !canonical_target.starts_with(&canonical_root)
+        || under_blocked_system_prefix(&canonical_target)
+    {
+        warn!("SRV010: storage path {} resolves outside the storage root", path);
+        return Err(FsError::new(
+            FsCase::InvalidPath,
+            format!("path {} resolves outside the storage root", path),
+        ));
     }
 
     Ok(canonical_target)
 }
 
 /// Atomic write of `bytes` to `target`: write to `<target>.tmp` then rename.
+/// `shown` is the path named in failure details.
 ///
 /// Rename is atomic on POSIX when source and destination live on the same
 /// filesystem. On Windows the rename is not atomic across drives; both hosts
 /// document the caveat (see HOST_BRIDGE.md).
-fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), i32> {
+fn atomic_write_bytes_named(target: &Path, shown: &str, bytes: &[u8]) -> Result<(), FsError> {
     // Parent directory: create if missing; reject if it exists as a file.
     if let Some(parent) = target.parent() {
         if !parent.as_os_str().is_empty() {
             if parent.exists() && !parent.is_dir() {
-                return Err(FS_WRITE_ERR_PARENT_NOT_DIR);
+                return Err(FsError::new(
+                    FsCase::NotADirectory,
+                    format!("a parent of {} is a file, not a folder", shown),
+                ));
             }
             if let Err(e) = fs::create_dir_all(parent) {
-                return Err(classify_io_error(&e));
+                return Err(classify_io_error(&e, shown));
             }
         }
     }
@@ -196,15 +351,69 @@ fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), i32> {
     if let Err(e) = fs::write(&tmp, bytes) {
         // Best-effort cleanup; ignore result.
         let _ = fs::remove_file(&tmp);
-        return Err(classify_io_error(&e));
+        return Err(classify_io_error(&e, shown));
     }
 
     if let Err(e) = fs::rename(&tmp, target) {
         let _ = fs::remove_file(&tmp);
-        return Err(classify_io_error(&e));
+        return Err(classify_io_error(&e, shown));
     }
 
     Ok(())
+}
+
+/// [`atomic_write_bytes_named`] naming the full target path in failures.
+#[cfg(test)]
+fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), FsError> {
+    atomic_write_bytes_named(target, &target.display().to_string(), bytes)
+}
+
+/// Read the file at the (already resolved) `target`. A missing file, or a
+/// folder at the path, is `notFound`.
+fn read_target(target: &Path, shown: &str) -> Result<Vec<u8>, FsError> {
+    match fs::metadata(target) {
+        Ok(md) if !md.is_file() => {
+            return Err(FsError::new(FsCase::NotFound, format!("no file at {}", shown)))
+        }
+        Ok(_) => {}
+        Err(e) if io_error_is_absent(&e) => {
+            return Err(FsError::new(FsCase::NotFound, format!("no file at {}", shown)))
+        }
+        Err(e) => return Err(classify_io_error(&e, shown)),
+    }
+    fs::read(target).map_err(|e| {
+        if io_error_is_absent(&e) {
+            FsError::new(FsCase::NotFound, format!("no file at {}", shown))
+        } else {
+            classify_io_error(&e, shown)
+        }
+    })
+}
+
+/// Is the (already resolved) `target` a regular file? A missing path or a
+/// folder is `Ok(false)`; only real failures are errors.
+fn exists_target(target: &Path, shown: &str) -> Result<bool, FsError> {
+    match fs::metadata(target) {
+        Ok(md) => Ok(md.is_file()),
+        Err(e) if io_error_is_absent(&e) => Ok(false),
+        Err(e) => Err(classify_io_error(&e, shown)),
+    }
+}
+
+/// Remove the (already resolved) `target`. `Ok(true)` removed; a missing path
+/// or a folder is `Ok(false)`.
+fn delete_target(target: &Path, shown: &str) -> Result<bool, FsError> {
+    match fs::metadata(target) {
+        Ok(md) if !md.is_file() => return Ok(false),
+        Ok(_) => {}
+        Err(e) if io_error_is_absent(&e) => return Ok(false),
+        Err(e) => return Err(classify_io_error(&e, shown)),
+    }
+    match fs::remove_file(target) {
+        Ok(()) => Ok(true),
+        Err(e) if io_error_is_absent(&e) => Ok(false),
+        Err(e) => Err(classify_io_error(&e, shown)),
+    }
 }
 
 /// Ensure the parent directory of `path` exists, creating it (and any missing
@@ -633,39 +842,41 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
     )?;
 
     // =========================================
-    // _fs_write_bytes — binary-safe atomic write with allowlist
+    // _fs_write_bytes — binary-safe atomic write under the storage root
     // =========================================
     //
     // Signature: (path_ptr: i32, path_len: i32, bytes_ptr: i32) -> i32
-    // - `path`  is (ptr, len) — a raw UTF-8 path.
+    // - `path`  is (ptr, len) — a raw UTF-8 path, relative to the storage root.
     // - `bytes` is a pointer to a length-prefixed byte buffer
     //   ([4-byte LE length][bytes]) — the exact layout produced by
     //   `_req_body_bytes`, so binary payloads flow request → hash → disk
     //   verbatim without a UTF-8 detour.
     //
-    // Returns 0 on success; non-zero error code on failure (see error code
-    // constants at the top of this file, and the contract table in
-    // foundation/spec/platform/HOST_BRIDGE.md).
+    // Returns 0 on success; non-zero on failure (codes at the top of this file;
+    // 3 invalid path, 6 unavailable, 7 too large). `_fs_last_error` carries the
+    // case and detail of the failure.
     linker.func_wrap(
         "env",
         "_fs_write_bytes",
         |mut caller: Caller<'_, S>, path_ptr: i32, path_len: i32, bytes_ptr: i32| -> i32 {
+            fs_error_reset();
+            let fail = |err: FsError| -> i32 {
+                fs_error_set(&err);
+                err.write_code()
+            };
             let path = match read_raw_string(&mut caller, path_ptr, path_len) {
                 Some(s) => s,
                 None => {
                     error!("_fs_write_bytes: failed to read path");
-                    return FS_WRITE_ERR_INVALID_PATH;
+                    return fail(FsError::new(FsCase::InvalidPath, "path is not readable text"));
                 }
             };
 
             let target = match resolve_allowlisted_path(&path) {
                 Ok(p) => p,
-                Err(code) => {
-                    debug!(
-                        "_fs_write_bytes: rejected path '{}' with code {}",
-                        path, code
-                    );
-                    return code;
+                Err(err) => {
+                    debug!("_fs_write_bytes: rejected path '{}': {}", path, err.text());
+                    return fail(err);
                 }
             };
 
@@ -677,28 +888,34 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
                 Some(m) => m,
                 None => {
                     error!("_fs_write_bytes: no exported 'memory'");
-                    return FS_WRITE_ERR_IO;
+                    return fail(FsError::new(FsCase::Io, "module exports no memory"));
                 }
             };
             let data = memory.data(&caller);
             let base = bytes_ptr as usize;
             if base + 4 > data.len() {
                 error!("_fs_write_bytes: bytes_ptr out of bounds");
-                return FS_WRITE_ERR_IO;
+                return fail(FsError::new(FsCase::Io, "content buffer out of bounds"));
             }
             let len_bytes: [u8; 4] = match data[base..base + 4].try_into() {
                 Ok(b) => b,
-                Err(_) => return FS_WRITE_ERR_IO,
+                Err(_) => return fail(FsError::new(FsCase::Io, "content buffer out of bounds")),
             };
             let payload_len = u32::from_le_bytes(len_bytes) as usize;
             let cap = storage_max_write_bytes();
             if payload_len > cap {
                 error!(
-                    "_fs_write_bytes: refused {} bytes for '{}': over the {} byte write cap \
-                     ({})",
+                    "SRV011: _fs_write_bytes: refused {} bytes for '{}': over the {} byte write \
+                     cap ({})",
                     payload_len, path, cap, STORAGE_MAX_WRITE_MB_ENV
                 );
-                return FS_WRITE_ERR_IO;
+                return fail(FsError::new(
+                    FsCase::TooLarge,
+                    format!(
+                        "{} bytes for {} is over the {} byte write limit",
+                        payload_len, path, cap
+                    ),
+                ));
             }
             let start = base + 4;
             let end = start + payload_len;
@@ -709,7 +926,7 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
                     end,
                     data.len()
                 );
-                return FS_WRITE_ERR_IO;
+                return fail(FsError::new(FsCase::Io, "content buffer out of bounds"));
             }
             let payload = data[start..end].to_vec();
 
@@ -720,9 +937,9 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
                 payload.len()
             );
 
-            match atomic_write_bytes(&target, &payload) {
+            match atomic_write_bytes_named(&target, &path, &payload) {
                 Ok(()) => FS_WRITE_OK,
-                Err(code) => code,
+                Err(err) => fail(err),
             }
         },
     )?;
@@ -732,55 +949,41 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
     linker.alias("env", "_fs_write_bytes", "env", "storage.write")?;
 
     // =========================================
-    // _fs_read_bytes — binary-safe read under allowlist
+    // _fs_read_bytes — binary-safe read under the storage root
     // =========================================
     //
     // Signature: (path_ptr: i32, path_len: i32) -> i32
     // Returns a pointer to a [4-byte LE length][bytes] buffer — same layout
     // as `_fs_write_bytes` accepts and `_crypto_sha256_bytes` returns.
     //
-    // Missing files, allowlist violations, and any I/O error all return an
-    // empty buffer (length 0). Callers disambiguate "missing" from "empty"
-    // via `_fs_exists`.
+    // On failure (including a missing file) the buffer is empty and
+    // `_fs_last_error` carries the case; on success it is "".
     linker.func_wrap(
         "env",
         "_fs_read_bytes",
         |mut caller: Caller<'_, S>, path_ptr: i32, path_len: i32| -> i32 {
+            fs_error_reset();
             let path = match read_raw_string(&mut caller, path_ptr, path_len) {
                 Some(s) => s,
                 None => {
                     error!("_fs_read_bytes: failed to read path");
+                    fs_error_set(&FsError::new(
+                        FsCase::InvalidPath,
+                        "path is not readable text",
+                    ));
                     return write_bytes_to_caller(&mut caller, &[]);
                 }
             };
 
-            let target = match resolve_allowlisted_path(&path) {
-                Ok(p) => p,
-                Err(code) => {
-                    debug!(
-                        "_fs_read_bytes: rejected path '{}' with code {}",
-                        path, code
-                    );
-                    return write_bytes_to_caller(&mut caller, &[]);
-                }
-            };
-
-            match fs::read(&target) {
+            let result = resolve_allowlisted_path(&path).and_then(|t| read_target(&t, &path));
+            match result {
                 Ok(bytes) => {
-                    debug!(
-                        "_fs_read_bytes: path='{}' target='{}' bytes={}",
-                        path,
-                        target.display(),
-                        bytes.len()
-                    );
+                    debug!("_fs_read_bytes: path='{}' bytes={}", path, bytes.len());
                     write_bytes_to_caller(&mut caller, &bytes)
                 }
-                Err(e) => {
-                    debug!(
-                        "_fs_read_bytes: read failed for '{}': {}",
-                        target.display(),
-                        e
-                    );
+                Err(err) => {
+                    debug!("_fs_read_bytes: '{}' failed: {}", path, err.text());
+                    fs_error_set(&err);
                     write_bytes_to_caller(&mut caller, &[])
                 }
             }
@@ -790,30 +993,35 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
     linker.alias("env", "_fs_read_bytes", "env", "storage.read")?;
 
     // =========================================
-    // _fs_exists — allowlisted regular-file existence probe
+    // _fs_exists — regular-file existence probe
     // =========================================
     //
     // Signature: (path_ptr: i32, path_len: i32) -> i32
-    // Returns 1 iff the resolved allowlisted path is a regular file.
-    // Directories, symlinks that resolve outside the allowlist, allowlist
-    // violations, and any I/O error all return 0.
+    // Returns 1 iff the path is a regular file. A missing path or a folder is
+    // 0 with no error; refused paths and real failures are 0 with an error in
+    // `_fs_last_error`.
     linker.func_wrap(
         "env",
         "_fs_exists",
         |mut caller: Caller<'_, S>, path_ptr: i32, path_len: i32| -> i32 {
+            fs_error_reset();
             let path = match read_raw_string(&mut caller, path_ptr, path_len) {
                 Some(s) => s,
-                None => return 0,
+                None => {
+                    fs_error_set(&FsError::new(
+                        FsCase::InvalidPath,
+                        "path is not readable text",
+                    ));
+                    return 0;
+                }
             };
-
-            let target = match resolve_allowlisted_path(&path) {
-                Ok(p) => p,
-                Err(_) => return 0,
-            };
-
-            match fs::metadata(&target) {
-                Ok(md) if md.is_file() => 1,
-                _ => 0,
+            match resolve_allowlisted_path(&path).and_then(|t| exists_target(&t, &path)) {
+                Ok(true) => 1,
+                Ok(false) => 0,
+                Err(err) => {
+                    fs_error_set(&err);
+                    0
+                }
             }
         },
     )?;
@@ -821,41 +1029,37 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
     linker.alias("env", "_fs_exists", "env", "storage.exists")?;
 
     // =========================================
-    // _fs_delete — allowlisted file removal
+    // _fs_delete — file removal under the storage root
     // =========================================
     //
     // Signature: (path_ptr: i32, path_len: i32) -> i32
-    // Returns 1 on successful removal, 0 when the file did not exist or
-    // removal failed for any reason. Underlying reason is logged so
-    // operators can distinguish 'already gone' from 'permission denied'.
+    // Returns 1 when a file was removed. A missing path or a folder is 0 with
+    // no error; refused paths and real failures are 0 with an error in
+    // `_fs_last_error`.
     linker.func_wrap(
         "env",
         "_fs_delete",
         |mut caller: Caller<'_, S>, path_ptr: i32, path_len: i32| -> i32 {
+            fs_error_reset();
             let path = match read_raw_string(&mut caller, path_ptr, path_len) {
                 Some(s) => s,
-                None => return 0,
-            };
-
-            let target = match resolve_allowlisted_path(&path) {
-                Ok(p) => p,
-                Err(code) => {
-                    debug!("_fs_delete: rejected path '{}' with code {}", path, code);
+                None => {
+                    fs_error_set(&FsError::new(
+                        FsCase::InvalidPath,
+                        "path is not readable text",
+                    ));
                     return 0;
                 }
             };
-
-            match fs::remove_file(&target) {
-                Ok(()) => {
-                    debug!("_fs_delete: removed '{}'", target.display());
+            match resolve_allowlisted_path(&path).and_then(|t| delete_target(&t, &path)) {
+                Ok(true) => {
+                    debug!("_fs_delete: removed '{}'", path);
                     1
                 }
-                Err(e) => {
-                    debug!(
-                        "_fs_delete: remove failed for '{}': {}",
-                        target.display(),
-                        e
-                    );
+                Ok(false) => 0,
+                Err(err) => {
+                    debug!("_fs_delete: '{}' failed: {}", path, err.text());
+                    fs_error_set(&err);
                     0
                 }
             }
@@ -863,6 +1067,21 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
     )?;
     linker.alias("env", "_fs_delete", "env", "fs.delete")?;
     linker.alias("env", "_fs_delete", "env", "storage.delete")?;
+
+    // =========================================
+    // _fs_last_error — failure of the last _fs_* call on this thread
+    // =========================================
+    //
+    // Signature: () -> i32 (length-prefixed string pointer)
+    // "<case>: <detail>", or "" when the last `_fs_*` call succeeded.
+    linker.func_wrap(
+        "env",
+        "_fs_last_error",
+        |mut caller: Caller<'_, S>| -> i32 {
+            let text = fs_error_get();
+            write_string_to_caller(&mut caller, &text)
+        },
+    )?;
 
     Ok(())
 }
@@ -1054,7 +1273,9 @@ mod tests {
         // An absolute path inside the legacy root is outside the storage root.
         let outside = legacy.path().canonicalize().unwrap().join("x.bin");
         assert_eq!(
-            resolve_allowlisted_path(outside.to_str().unwrap()).unwrap_err(),
+            resolve_allowlisted_path(outside.to_str().unwrap())
+                .unwrap_err()
+                .write_code(),
             FS_WRITE_ERR_INVALID_PATH
         );
     }
@@ -1062,9 +1283,10 @@ mod tests {
     /// Full round-trip: resolve path via allowlist, then atomically write.
     /// Panics if the allowlist rejects the path. Returns whatever
     /// `atomic_write_bytes` returned.
-    fn write_bytes_within_root(rel: &str, root: &Path, bytes: &[u8]) -> Result<PathBuf, i64> {
-        let full = root.join(rel);
-        let target = resolve_allowlisted_path(full.to_str().unwrap())?;
+    // Updated: convergence decision lib-storage STO-04 — absolute paths are always
+    // refused, so the helper passes the path relative to the root.
+    fn write_bytes_within_root(rel: &str, _root: &Path, bytes: &[u8]) -> Result<PathBuf, FsError> {
+        let target = resolve_allowlisted_path(rel)?;
         atomic_write_bytes(&target, bytes)?;
         Ok(target)
     }
@@ -1134,8 +1356,8 @@ mod tests {
         let _env = EnvGuard::set(&root);
 
         let outside = outside_tmp.path().canonicalize().unwrap().join("bad.bin");
-        let code = resolve_allowlisted_path(outside.to_str().unwrap()).unwrap_err();
-        assert_eq!(code, FS_WRITE_ERR_INVALID_PATH);
+        let err = resolve_allowlisted_path(outside.to_str().unwrap()).unwrap_err();
+        assert_eq!(err.write_code(), FS_WRITE_ERR_INVALID_PATH);
     }
 
     #[test]
@@ -1144,9 +1366,12 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let _env = EnvGuard::unset();
 
-        let path = tmp.path().join("anywhere.bin");
-        let code = resolve_allowlisted_path(path.to_str().unwrap()).unwrap_err();
-        assert_eq!(code, FS_WRITE_ERR_INVALID_PATH);
+        // Updated: convergence decision lib-storage STO-06 — no root is
+        // `unavailable` (code 6), not an invalid path.
+        let _ = tmp;
+        let err = resolve_allowlisted_path("anywhere.bin").unwrap_err();
+        assert_eq!(err.write_code(), FS_WRITE_ERR_UNAVAILABLE);
+        assert_eq!(err.case, FsCase::Unavailable);
     }
 
     #[test]
@@ -1158,9 +1383,8 @@ mod tests {
 
         // The `..` component alone is enough to reject regardless of where it
         // canonicalizes — path_has_forbidden_syntax runs before canonicalization.
-        let bad = root.join("sub/../escape.bin");
-        let code = resolve_allowlisted_path(bad.to_str().unwrap()).unwrap_err();
-        assert_eq!(code, FS_WRITE_ERR_INVALID_PATH);
+        let err = resolve_allowlisted_path("sub/../escape.bin").unwrap_err();
+        assert_eq!(err.write_code(), FS_WRITE_ERR_INVALID_PATH);
     }
 
     #[test]
@@ -1170,9 +1394,8 @@ mod tests {
         let root = tmp.path().canonicalize().unwrap();
         let _env = EnvGuard::set(&root);
 
-        let bad = format!("{}/bad\0.bin", root.display());
-        let code = resolve_allowlisted_path(&bad).unwrap_err();
-        assert_eq!(code, FS_WRITE_ERR_INVALID_PATH);
+        let err = resolve_allowlisted_path("sub/bad\0.bin").unwrap_err();
+        assert_eq!(err.write_code(), FS_WRITE_ERR_INVALID_PATH);
     }
 
     #[test]
@@ -1249,14 +1472,14 @@ mod tests {
         // Create a regular file, then try to write "underneath" it.
         let blocker = root.join("blocker");
         fs::write(&blocker, b"i am a file").unwrap();
-        let bad = root.join("blocker/child.bin");
         // resolve_allowlisted_path uses canonicalize_lenient; since the leaf
         // doesn't exist, it canonicalizes the parent — which IS an existing
         // file. That resolves under the root, so allowlist passes; the failure
         // then surfaces from atomic_write_bytes.
-        let target = resolve_allowlisted_path(bad.to_str().unwrap()).unwrap();
-        let code = atomic_write_bytes(&target, b"data").unwrap_err();
-        assert_eq!(code, FS_WRITE_ERR_PARENT_NOT_DIR);
+        let target = resolve_allowlisted_path("blocker/child.bin").unwrap();
+        let err = atomic_write_bytes(&target, b"data").unwrap_err();
+        assert_eq!(err.write_code(), FS_WRITE_ERR_PARENT_NOT_DIR);
+        assert_eq!(err.case, FsCase::NotADirectory);
     }
 
     #[test]
@@ -1266,7 +1489,274 @@ mod tests {
         // the blocked-prefix guard must still refuse `/proc/self/mem`.
         let _env = EnvGuard::set(Path::new("/"));
 
-        let code = resolve_allowlisted_path("/proc/self/mem").unwrap_err();
-        assert_eq!(code, FS_WRITE_ERR_INVALID_PATH);
+        // Updated: convergence decision lib-storage STO-04 — the path is
+        // relative to the root (`/`), the blocked-prefix guard still refuses it.
+        let err = resolve_allowlisted_path("proc/self/mem").unwrap_err();
+        assert_eq!(err.write_code(), FS_WRITE_ERR_INVALID_PATH);
+    }
+
+    // ---------- STO-02..09: failure cases and `_fs_last_error` text ----------
+
+    /// Run `f` with a fresh temp root set and the env lock held.
+    fn with_root<T>(f: impl FnOnce(&Path) -> T) -> T {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let _env = EnvGuard::set_storage_root(&root, None);
+        f(&root)
+    }
+
+    fn refused(path: &str) -> FsError {
+        resolve_allowlisted_path(path).unwrap_err()
+    }
+
+    #[test]
+    fn invalid_path_empty_absolute_dotdot_nul() {
+        with_root(|_| {
+            for p in ["", "/etc/x", "\\share\\x", "a/../b", "..", "a\0b"] {
+                let e = refused(p);
+                assert_eq!(e.case, FsCase::InvalidPath, "path {:?}", p);
+                assert_eq!(e.write_code(), FS_WRITE_ERR_INVALID_PATH);
+                assert!(e.text().starts_with("invalidPath: "), "{}", e.text());
+            }
+            assert_eq!(
+                refused("/etc/x").text(),
+                "invalidPath: absolute path /etc/x (paths are relative to the storage root)"
+            );
+        });
+    }
+
+    #[test]
+    fn absolute_path_inside_root_is_refused() {
+        // Updated: convergence decision lib-storage STO-04 (was accepted inside the root).
+        with_root(|root| {
+            let inside = root.join("a.txt");
+            assert_eq!(refused(inside.to_str().unwrap()).case, FsCase::InvalidPath);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_escape_is_invalid_path() {
+        with_root(|root| {
+            let outside = TempDir::new().unwrap();
+            std::os::unix::fs::symlink(outside.path(), root.join("link")).unwrap();
+            let e = refused("link/secret.txt");
+            assert_eq!(e.case, FsCase::InvalidPath);
+            assert!(e.detail.contains("outside the storage root"), "{}", e.detail);
+        });
+    }
+
+    #[test]
+    fn no_root_configured_is_unavailable() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvGuard::unset();
+        let e = refused("a.txt");
+        assert_eq!(e.case, FsCase::Unavailable);
+        assert_eq!(
+            e.text(),
+            "unavailable: no storage root configured (set FRAME_STORAGE_ROOT)"
+        );
+        assert_eq!(e.write_code(), FS_WRITE_ERR_UNAVAILABLE);
+    }
+
+    #[test]
+    fn empty_root_variable_is_unavailable() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvGuard::capture();
+        std::env::set_var(STORAGE_ROOT_ENV, "");
+        std::env::remove_var(LEGACY_STORAGE_ROOT_ENV);
+        assert_eq!(refused("a.txt").case, FsCase::Unavailable);
+    }
+
+    #[test]
+    fn missing_root_folder_is_unavailable() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let _env = EnvGuard::set_storage_root(&tmp.path().join("does-not-exist"), None);
+        let e = refused("a.txt");
+        assert_eq!(e.case, FsCase::Unavailable);
+        assert!(e.detail.starts_with("storage root "), "{}", e.detail);
+    }
+
+    #[test]
+    fn read_missing_file_is_not_found() {
+        with_root(|_| {
+            let t = resolve_allowlisted_path("uploads/a.txt").unwrap();
+            let e = read_target(&t, "uploads/a.txt").unwrap_err();
+            assert_eq!(e.text(), "notFound: no file at uploads/a.txt");
+        });
+    }
+
+    #[test]
+    fn read_folder_is_not_found_and_read_success_has_bytes() {
+        with_root(|root| {
+            fs::create_dir_all(root.join("d")).unwrap();
+            let t = resolve_allowlisted_path("d").unwrap();
+            assert_eq!(read_target(&t, "d").unwrap_err().case, FsCase::NotFound);
+
+            let t = resolve_allowlisted_path("f.bin").unwrap();
+            atomic_write_bytes_named(&t, "f.bin", &[0, 1, 255]).unwrap();
+            assert_eq!(read_target(&t, "f.bin").unwrap(), vec![0, 1, 255]);
+        });
+    }
+
+    #[test]
+    fn read_through_a_file_parent_is_not_found() {
+        with_root(|root| {
+            fs::write(root.join("blocker"), b"x").unwrap();
+            let t = resolve_allowlisted_path("blocker/child").unwrap();
+            assert_eq!(read_target(&t, "blocker/child").unwrap_err().case, FsCase::NotFound);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_unreadable_file_is_permission_denied() {
+        use std::os::unix::fs::PermissionsExt;
+        with_root(|root| {
+            let f = root.join("secret.bin");
+            fs::write(&f, b"x").unwrap();
+            fs::set_permissions(&f, fs::Permissions::from_mode(0o000)).unwrap();
+            // Root can read anything; only assert when the OS enforces the mode.
+            if fs::read(&f).is_err() {
+                let t = resolve_allowlisted_path("secret.bin").unwrap();
+                let e = read_target(&t, "secret.bin").unwrap_err();
+                assert_eq!(e.case, FsCase::PermissionDenied);
+                assert_eq!(e.text(), "permissionDenied: permission denied for secret.bin");
+            }
+            fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
+        });
+    }
+
+    #[test]
+    fn exists_file_folder_and_missing() {
+        with_root(|root| {
+            fs::write(root.join("f"), b"x").unwrap();
+            fs::create_dir_all(root.join("d")).unwrap();
+            let t = |p: &str| resolve_allowlisted_path(p).unwrap();
+            assert!(exists_target(&t("f"), "f").unwrap());
+            assert!(!exists_target(&t("d"), "d").unwrap());
+            assert!(!exists_target(&t("nope"), "nope").unwrap());
+            assert!(!exists_target(&t("f/under"), "f/under").unwrap());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exists_in_unsearchable_folder_is_permission_denied() {
+        use std::os::unix::fs::PermissionsExt;
+        with_root(|root| {
+            let d = root.join("locked");
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("f"), b"x").unwrap();
+            fs::set_permissions(&d, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::metadata(d.join("f")).is_err() {
+                let t = d.join("f");
+                let e = exists_target(&t, "locked/f").unwrap_err();
+                assert_eq!(e.case, FsCase::PermissionDenied);
+            }
+            fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+        });
+    }
+
+    #[test]
+    fn delete_removes_file_and_ignores_missing_and_folder() {
+        with_root(|root| {
+            fs::write(root.join("f"), b"x").unwrap();
+            fs::create_dir_all(root.join("d")).unwrap();
+            let t = |p: &str| resolve_allowlisted_path(p).unwrap();
+            assert!(delete_target(&t("f"), "f").unwrap());
+            assert!(!root.join("f").exists());
+            assert!(!delete_target(&t("f"), "f").unwrap());
+            assert!(!delete_target(&t("d"), "d").unwrap());
+            assert!(root.join("d").is_dir());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_in_read_only_folder_is_permission_denied() {
+        use std::os::unix::fs::PermissionsExt;
+        with_root(|root| {
+            let d = root.join("ro");
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("f"), b"x").unwrap();
+            fs::set_permissions(&d, fs::Permissions::from_mode(0o555)).unwrap();
+            let probe = d.join("probe");
+            if fs::write(&probe, b"x").is_err() {
+                let t = resolve_allowlisted_path("ro/f").unwrap();
+                let e = delete_target(&t, "ro/f").unwrap_err();
+                assert_eq!(e.case, FsCase::PermissionDenied);
+            }
+            fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+        });
+    }
+
+    #[test]
+    fn write_parent_is_file_is_not_a_directory() {
+        with_root(|root| {
+            fs::write(root.join("blocker"), b"x").unwrap();
+            let t = resolve_allowlisted_path("blocker/c.bin").unwrap();
+            let e = atomic_write_bytes_named(&t, "blocker/c.bin", b"d").unwrap_err();
+            assert_eq!(
+                e.text(),
+                "notADirectory: a parent of blocker/c.bin is a file, not a folder"
+            );
+            assert_eq!(e.write_code(), 4);
+        });
+    }
+
+    #[test]
+    fn write_into_read_only_folder_is_permission_denied() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            with_root(|root| {
+                let d = root.join("ro");
+                fs::create_dir_all(&d).unwrap();
+                fs::set_permissions(&d, fs::Permissions::from_mode(0o555)).unwrap();
+                if fs::write(d.join("probe"), b"x").is_err() {
+                    let t = resolve_allowlisted_path("ro/f.bin").unwrap();
+                    let e = atomic_write_bytes_named(&t, "ro/f.bin", b"d").unwrap_err();
+                    assert_eq!(e.case, FsCase::PermissionDenied);
+                    assert_eq!(e.write_code(), FS_WRITE_ERR_PERMISSION);
+                }
+                fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+            });
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classify_maps_errno() {
+        let nospace = std::io::Error::from_raw_os_error(28);
+        let e = classify_io_error(&nospace, "a");
+        assert_eq!(e.case, FsCase::NoSpace);
+        assert_eq!(e.write_code(), FS_WRITE_ERR_DISK_FULL);
+        let notdir = std::io::Error::from_raw_os_error(20);
+        assert_eq!(classify_io_error(&notdir, "a").case, FsCase::NotADirectory);
+        let other = std::io::Error::from_raw_os_error(5);
+        let e = classify_io_error(&other, "a");
+        assert_eq!(e.case, FsCase::Io);
+        assert!(e.text().starts_with("io: "), "{}", e.text());
+        assert_eq!(e.write_code(), FS_WRITE_ERR_IO);
+    }
+
+    #[test]
+    fn too_large_has_its_own_code() {
+        let e = FsError::new(FsCase::TooLarge, "x");
+        assert_eq!(e.write_code(), 7);
+        assert_eq!(e.text(), "tooLarge: x");
+    }
+
+    #[test]
+    fn last_error_slot_resets_and_holds_text() {
+        fs_error_reset();
+        assert_eq!(fs_error_get(), "");
+        fs_error_set(&FsError::new(FsCase::NotFound, "no file at a"));
+        assert_eq!(fs_error_get(), "notFound: no file at a");
+        fs_error_reset();
+        assert_eq!(fs_error_get(), "");
     }
 }

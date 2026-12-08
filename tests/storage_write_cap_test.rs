@@ -1,5 +1,5 @@
 //! STORAGE-H003 (issue #14): `_fs_write_bytes` (`storage.write`) refuses a
-//! write larger than the per-call cap with error code 5 and writes nothing.
+//! write larger than the per-call cap with error code 7 (tooLarge, decision STO-07) and writes nothing.
 //! The cap is 200 MB unless `FRAME_STORAGE_MAX_WRITE_MB` sets another one;
 //! this test sets 1 MB so it does not need 200 MB of WASM memory.
 //!
@@ -24,7 +24,7 @@ const WAT: &str = r#"
 "#;
 
 #[test]
-fn writes_over_the_cap_are_refused_with_code_5() {
+fn writes_over_the_cap_are_refused_with_code_7() {
     let root = tempfile::tempdir().expect("tempdir");
     // SAFETY: the only test in this binary; nothing reads the environment
     // concurrently.
@@ -46,17 +46,20 @@ fn writes_over_the_cap_are_refused_with_code_5() {
     let buf = 65536usize;
     let over = 1024 * 1024 + 1;
     memory.data_mut(&mut store)[buf..buf + 4].copy_from_slice(&(over as u32).to_le_bytes());
+    // Updated: convergence decision lib-storage STO-04 — paths are relative to
+    // the root (absolute paths are refused).
     let big_path = root.path().join("big.bin");
-    let big = big_path.to_str().unwrap().to_string();
+    let big = "big.bin".to_string();
     let small_path = root.path().join("small.bin");
-    let small = small_path.to_str().unwrap().to_string();
+    let small = "small.bin".to_string();
     let path_at = 2048usize;
     memory.data_mut(&mut store)[path_at..path_at + big.len()].copy_from_slice(big.as_bytes());
 
     let code = write
         .call(&mut store, (path_at as i32, big.len() as i32, buf as i32))
         .expect("must not trap");
-    assert_eq!(code, 5, "a write over the cap returns code 5");
+    // Updated: convergence decision lib-storage STO-07 — own code 7 (was 5).
+    assert_eq!(code, 7, "a write over the cap returns code 7");
     assert!(!big_path.exists(), "nothing is written");
 
     memory.data_mut(&mut store)[buf..buf + 4].copy_from_slice(&10u32.to_le_bytes());

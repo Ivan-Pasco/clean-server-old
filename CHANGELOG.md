@@ -5,6 +5,53 @@ All notable changes to Clean Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.141] — storage and jobs library slice 5.5 (breaking)
+
+Phase 5 slice 5.5 (convergence decisions STO-02..09, JOB-07..09, JOB-F6 of
+gaps/lib-storage.md and gaps/lib-jobs.md). Pairs with frame.storage and
+frame.jobs.
+
+### Added
+
+- `_fs_last_error() -> string`: the failure of the most recent
+  `_fs_write_bytes` / `_fs_read_bytes` / `_fs_exists` / `_fs_delete` call on
+  this thread, as `<case>: <detail>`, or `""` when that call succeeded. Cases:
+  `invalidPath`, `notFound`, `tooLarge`, `notADirectory`, `permissionDenied`,
+  `noSpace`, `unavailable`, `io`. The frame.storage helpers read it right after
+  each call and raise (STO-02, STO-09).
+- `_job_scheduled_at() -> i64` (alias `job.scheduledAt`): Unix seconds. In a job
+  handler, the time the job was first scheduled for (the enqueue time, or the
+  time given to `enqueueAt`), the same on every retry; in a schedule body, the
+  firing minute; 0 elsewhere (JOB-07). `__clean_jobs` gets a `run_at_ms`
+  column (added with `ALTER TABLE` to existing tables).
+
+### Changed (behavior)
+
+- Storage paths: absolute paths are always refused, also inside the root
+  (STO-04). An empty path, a `..` segment or a NUL byte is `invalidPath`
+  (logged `SRV009`); a path that resolves outside the root, symlinks
+  included, is `invalidPath` (logged `SRV010`). No storage root configured, or
+  a root that cannot be used, is `unavailable` instead of an invalid path
+  (STO-06). A write over the cap is `tooLarge` (logged `SRV011`, STO-07).
+- `_fs_write_bytes` return codes: 3 invalid path, 6 unavailable, 7 too large
+  (a write over the cap was 5); 0..5 as before.
+- `_fs_read_bytes`: a missing file or a folder at the path is `notFound`
+  (empty buffer plus the error). `_fs_exists` / `_fs_delete`: a missing file or
+  a folder is `0` with no error; refused paths and real failures are `0` with
+  the error.
+- `_job_fail`, `_job_succeed` and `_job_retry_after` end a job handler at once:
+  the outcome is recorded and the host function returns an error, so the
+  handler stops (code after the call never runs, a user `onError` does not
+  catch it). The stop is not logged as an error and does not count as a failed
+  attempt (JOB-08). Outside a job they warn and return as before.
+- `_job_retry_after(seconds)` is the outcome "retry after N seconds": the
+  job goes back to pending at now + N (overriding backoff) while attempts
+  remain; on the last attempt it is failed with `job.retryAfter on the last
+  attempt (<attempt> of <max>)` (JOB-09).
+- Cron day rule: when both the day-of-month and the day-of-week fields are
+  restricted (do not start with `*`), a minute matches when either matches;
+  otherwise both must match (JOB-F6).
+
 ## [1.9.140] — auth library slice 5.2 (breaking)
 
 Phase 5 slice 5.2 (convergence decisions 04-libraries Group 1, gaps AUT-* of
