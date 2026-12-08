@@ -61,6 +61,7 @@ TIER2_FILES=(
   req_ip_bridge_test.rs
   integer_i64_abi_test.rs
   library_bridges_test.rs
+  binary_bridges_test.rs
 )
 
 TIER3_FILES=(

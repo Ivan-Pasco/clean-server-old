@@ -133,6 +133,7 @@ jobs:
           - req_ip_bridge_test
           - integer_i64_abi_test
           - library_bridges_test
+          - binary_bridges_test
     steps:
       - uses: actions/checkout@v4
 
