@@ -501,5 +501,26 @@ jobs:
       - name: host_functions_test (HTTP E2E)
         run: cargo test --test host_functions_test
 
+      # startup_order_test compiles programs with `libraries: data` and
+      # `libraries: server`, so it needs the released Frame plugins next to
+      # the compiler.
+      - name: Install Frame plugins (old toolchain)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.cleen/plugins"
+          tag="$(gh release view --repo Ivan-Pasco/cleen-framework-old --json tagName -q .tagName)"
+          echo "Fetching Frame plugins from framework release: $tag"
+          gh release download "$tag" \
+            --repo Ivan-Pasco/cleen-framework-old \
+            --pattern "frame-plugins-${tag#v}.tar.gz" \
+            --clobber -D "$RUNNER_TEMP"
+          tar -xzf "$RUNNER_TEMP/frame-plugins-${tag#v}.tar.gz" -C "$HOME/.cleen/plugins"
+          ls "$HOME/.cleen/plugins"
+
+      - name: startup_order_test (migrations before start:, http errors)
+        run: cargo test --test startup_order_test
+
       - name: wasm_alignment_test (compiled programs)
         run: cargo test --test wasm_alignment_test _with_cln

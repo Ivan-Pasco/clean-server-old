@@ -68,6 +68,7 @@ TIER3_FILES=(
   host_functions_test.rs
   server_smoke_test.rs
   server_library_test.rs
+  startup_order_test.rs
 )
 
 # ---------------------------------------------------------------------------

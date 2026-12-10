@@ -5,6 +5,16 @@ All notable changes to Clean Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.149] — startup order tests
+
+### Added
+
+- `tests/startup_order_test.rs` (T3, runs in the e2e job with the released
+  Frame plugins): a program's `migrate` blocks are applied before its
+  `start:` body runs (issue #28), and an outgoing `http.*` call that gets no
+  response raises — `onError` gives its fallback, without it the error stops
+  `start:` (issue #10).
+
 ## [1.9.147] — ui library slice (gaps UI-03, UI-12)
 
 Pairs with frame.ui 4.0.0 and clean-language-compiler-old 0.33.227.
