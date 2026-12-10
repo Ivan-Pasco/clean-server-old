@@ -162,7 +162,7 @@ def main():
     out.append("/// Register Layer 3 bridge stubs for all frame.canvas host functions.")
     out.append("///")
     out.append("/// Macro mirrors the canonical `_namespace_fn` → `namespace.fn` dual registration")
-    out.append("/// used in `bridge.rs`. See `foundation/platform-architecture/HOST_BRIDGE.md`")
+    out.append("/// used in `bridge.rs`. See `foundation/spec/platform/HOST_BRIDGE.md`")
     out.append("/// § Dual Naming.")
     out.append("macro_rules! register_bridge_fn {")
     out.append("    ($linker:expr, $name:literal, $func:expr) => {{")

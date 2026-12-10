@@ -267,6 +267,60 @@ pub fn register_canvas_stubs(linker: &mut Linker<WasmState>) -> RuntimeResult<()
                                                             _p5: i32,
                                                             _l5: i32|
      -> i64 { 0 });
+    register_bridge_fn!(linker, "_canvas_rect_stroke", |_caller: Caller<
+        '_,
+        WasmState,
+    >,
+                                                        _a0: i64,
+                                                        _a1: f64,
+                                                        _a2: f64,
+                                                        _a3: f64,
+                                                        _a4: f64,
+                                                        _a5: f64,
+                                                        _a6: f64,
+                                                        _p7: i32,
+                                                        _l7: i32|
+     -> i64 { 0 });
+    register_bridge_fn!(linker, "_canvas_circle_stroke", |_caller: Caller<
+        '_,
+        WasmState,
+    >,
+                                                          _a0: i64,
+                                                          _a1: f64,
+                                                          _a2: f64,
+                                                          _a3: f64,
+                                                          _a4: f64,
+                                                          _p5: i32,
+                                                          _l5: i32|
+     -> i64 { 0 });
+    register_bridge_fn!(linker, "_canvas_ellipse_stroke", |_caller: Caller<
+        '_,
+        WasmState,
+    >,
+                                                           _a0: i64,
+                                                           _a1: f64,
+                                                           _a2: f64,
+                                                           _a3: f64,
+                                                           _a4: f64,
+                                                           _a5: f64,
+                                                           _p6: i32,
+                                                           _l6: i32|
+     -> i64 { 0 });
+    register_bridge_fn!(linker, "_canvas_triangle_stroke", |_caller: Caller<
+        '_,
+        WasmState,
+    >,
+                                                            _a0: i64,
+                                                            _a1: f64,
+                                                            _a2: f64,
+                                                            _a3: f64,
+                                                            _a4: f64,
+                                                            _a5: f64,
+                                                            _a6: f64,
+                                                            _a7: f64,
+                                                            _p8: i32,
+                                                            _l8: i32|
+     -> i64 { 0 });
     register_bridge_fn!(linker, "_canvas_text", |_caller: Caller<'_, WasmState>,
                                                  _a0: i64,
                                                  _p1: i32,
@@ -819,6 +873,13 @@ pub fn register_canvas_stubs(linker: &mut Linker<WasmState>) -> RuntimeResult<()
                                                    _p0: i32,
                                                    _l0: i32,
                                                    _a1: f64|
+     -> i64 { 0 });
+    register_bridge_fn!(linker, "_timeline_resume", |_caller: Caller<
+        '_,
+        WasmState,
+    >,
+                                                     _p0: i32,
+                                                     _l0: i32|
      -> i64 { 0 });
     register_bridge_fn!(linker, "_anim_state_start", |_caller: Caller<
         '_,
@@ -1619,6 +1680,23 @@ pub fn register_canvas_stubs(linker: &mut Linker<WasmState>) -> RuntimeResult<()
                                                        _l2: i32,
                                                        _a3: f64,
                                                        _a4: f64|
+     -> i64 { 0 });
+    register_bridge_fn!(linker, "_sprite_draw_state_ex", |_caller: Caller<
+        '_,
+        WasmState,
+    >,
+                                                          _a0: i64,
+                                                          _p1: i32,
+                                                          _l1: i32,
+                                                          _p2: i32,
+                                                          _l2: i32,
+                                                          _a3: f64,
+                                                          _a4: f64,
+                                                          _a5: i64,
+                                                          _a6: i64,
+                                                          _p7: i32,
+                                                          _l7: i32,
+                                                          _a8: f64|
      -> i64 { 0 });
     register_bridge_fn!(linker, "_tween_animate_path", |_caller: Caller<
         '_,
