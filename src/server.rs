@@ -1019,9 +1019,10 @@ async fn serve_file_under(
     let request = builder.body(Body::empty()).ok()?;
     let mut service = ServeDir::new(root);
     match service.try_call(request).await {
-        Ok(response) if response.status() == StatusCode::OK
-            || response.status() == StatusCode::NOT_MODIFIED
-            || response.status() == StatusCode::PARTIAL_CONTENT =>
+        Ok(response)
+            if response.status() == StatusCode::OK
+                || response.status() == StatusCode::NOT_MODIFIED
+                || response.status() == StatusCode::PARTIAL_CONTENT =>
         {
             Some(response.map(Body::new))
         }

@@ -107,7 +107,6 @@ pub fn create_linker(engine: &Engine) -> RuntimeResult<Linker<WasmState>> {
     register_test_functions(&mut linker)?;
     register_sse_functions(&mut linker)?;
     register_websocket_functions(&mut linker)?;
-    register_browser_stub_functions(&mut linker)?;
     register_email_functions(&mut linker)?;
     register_jobs_functions(&mut linker)?;
     register_locale_functions(&mut linker)?;
@@ -5995,165 +5994,6 @@ fn register_sse_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
     Ok(())
 }
 
-/// Register browser-only no-op stubs.
-///
-/// These functions are implemented by the frame.ui browser runtime. The server
-/// registers no-op stubs so WASM modules that import them can instantiate on the
-/// server without trapping. String-returning stubs return LP empty string or the
-/// fixed JSON literals `"[]"` / `"{}"` as specified in FEXT-1/2/3/5.
-fn register_browser_stub_functions(linker: &mut Linker<WasmState>) -> RuntimeResult<()> {
-    // ── DOM Query stubs (FEXT-2) ────────────────────────────────────────────
-
-    register_bridge_fn!(linker, "_ui_get_bounds", |mut caller: Caller<
-        '_,
-        WasmState,
-    >,
-                                                   _sel_ptr: i32,
-                                                   _sel_len: i32|
-     -> i32 {
-        write_string_to_caller(&mut caller, "")
-    });
-
-    register_bridge_fn!(linker, "_ui_get_offset_bounds", |mut caller: Caller<
-        '_,
-        WasmState,
-    >,
-                                                          _sel_ptr: i32,
-                                                          _sel_len: i32|
-     -> i32 {
-        write_string_to_caller(&mut caller, "")
-    });
-
-    register_bridge_fn!(linker, "_ui_get_scroll", |mut caller: Caller<
-        '_,
-        WasmState,
-    >,
-                                                   _sel_ptr: i32,
-                                                   _sel_len: i32|
-     -> i32 {
-        write_string_to_caller(&mut caller, "")
-    });
-
-    register_bridge_fn!(linker, "_ui_set_scroll", |_caller: Caller<
-        '_,
-        WasmState,
-    >,
-                                                   _sel_ptr: i32,
-                                                   _sel_len: i32,
-                                                   _x: f64,
-                                                   _y: f64|
-     -> i32 { 0 });
-
-    register_bridge_fn!(linker, "_ui_query_all", |mut caller: Caller<
-        '_,
-        WasmState,
-    >,
-                                                  _sel_ptr: i32,
-                                                  _sel_len: i32|
-     -> i32 {
-        write_string_to_caller(&mut caller, "[]")
-    });
-
-    register_bridge_fn!(linker, "_ui_get_computed_style", |mut caller: Caller<
-        '_,
-        WasmState,
-    >,
-                                                           _sel_ptr: i32,
-                                                           _sel_len: i32,
-                                                           _prop_ptr: i32,
-                                                           _prop_len: i32|
-     -> i32 {
-        write_string_to_caller(&mut caller, "")
-    });
-
-    // ── DOM Patching stub (FEXT-5) ──────────────────────────────────────────
-
-    register_bridge_fn!(linker, "_ui_patch", |_caller: Caller<'_, WasmState>,
-                                              _sel_ptr: i32,
-                                              _sel_len: i32,
-                                              _html_ptr: i32,
-                                              _html_len: i32|
-     -> i32 { 0 });
-
-    // ── iframe Communication stubs (FEXT-3) ────────────────────────────────
-
-    // (selector, message, target origin) -> 1 when posted; a server has no
-    // iframe, so nothing is posted.
-    register_bridge_fn!(linker, "_ui_iframe_send", |_caller: Caller<
-        '_,
-        WasmState,
-    >,
-                                                    _sel_ptr: i32,
-                                                    _sel_len: i32,
-                                                    _msg_ptr: i32,
-                                                    _msg_len: i32,
-                                                    _origin_ptr: i32,
-                                                    _origin_len: i32|
-     -> i32 { 0 });
-
-    register_bridge_fn!(linker, "_ui_iframe_on_message", |_caller: Caller<
-        '_,
-        WasmState,
-    >,
-                                                          _handler_ptr: i32,
-                                                          _handler_len: i32|
-     -> i32 { 0 });
-
-    register_bridge_fn!(linker, "_ui_iframe_get_bounds", |mut caller: Caller<
-        '_,
-        WasmState,
-    >,
-                                                          _iframe_sel_ptr: i32,
-                                                          _iframe_sel_len: i32,
-                                                          _inner_sel_ptr: i32,
-                                                          _inner_sel_len: i32|
-     -> i32 {
-        write_string_to_caller(&mut caller, "")
-    });
-
-    register_bridge_fn!(linker, "_ui_iframe_inject", |_caller: Caller<
-        '_,
-        WasmState,
-    >,
-                                                      _sel_ptr: i32,
-                                                      _sel_len: i32,
-                                                      _script_ptr: i32,
-                                                      _script_len: i32|
-     -> i32 { 0 });
-
-    // ── Drag Data stubs (FEXT-1) ────────────────────────────────────────────
-
-    register_bridge_fn!(linker, "_ui_set_drag_data", |_caller: Caller<
-        '_,
-        WasmState,
-    >,
-                                                      _key_ptr: i32,
-                                                      _key_len: i32,
-                                                      _val_ptr: i32,
-                                                      _val_len: i32|
-     -> i32 { 0 });
-
-    register_bridge_fn!(linker, "_ui_get_drag_data", |mut caller: Caller<
-        '_,
-        WasmState,
-    >,
-                                                      _key_ptr: i32,
-                                                      _key_len: i32|
-     -> i32 {
-        write_string_to_caller(&mut caller, "")
-    });
-
-    register_bridge_fn!(linker, "_ui_event_data_json", |mut caller: Caller<
-        '_,
-        WasmState,
-    >|
-     -> i32 {
-        write_string_to_caller(&mut caller, "{}")
-    });
-
-    Ok(())
-}
-
 /// The `Content-Disposition` value `_res_download(filename)` sets (gap
 /// SRV-19). A name of printable ASCII other than `"` and `\` keeps the
 /// plain form `attachment; filename="<name>"`. Any other name gets the
@@ -8137,6 +7977,9 @@ mod tests {
         #[serde(default = "default_expand_strings")]
         expand_strings: bool,
         description: String,
+        /// Hosts that implement the function; empty means every host.
+        #[serde(default)]
+        hosts: Vec<String>,
     }
 
     /// Default for the `expand_strings` field on registry entries.
@@ -8243,9 +8086,16 @@ mod tests {
         let registry: Registry =
             toml::from_str(&toml_str).expect("Failed to parse function-registry.toml");
 
-        // Filter for Layer 3 functions only (server-specific scope)
-        let layer3_funcs: Vec<&FunctionEntry> =
-            registry.functions.iter().filter(|f| f.layer == 3).collect();
+        // Filter for Layer 3 functions only (server-specific scope). A
+        // browser-only function has no server implementation (gap UI-12).
+        let layer3_funcs: Vec<&FunctionEntry> = registry
+            .functions
+            .iter()
+            .filter(|f| {
+                f.layer == 3
+                    && (f.hosts.is_empty() || f.hosts.iter().any(|h| h == "server" || h == "all"))
+            })
+            .collect();
 
         assert!(
             layer3_funcs.len() >= 30,

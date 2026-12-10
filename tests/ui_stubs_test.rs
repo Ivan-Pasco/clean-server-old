@@ -1,8 +1,8 @@
 //! UI Bridge Stub Coverage Test
 //!
-//! Verifies that the server linker registers a working stub for every
-//! browser-side frame.ui bridge function, so that WASM modules compiled with
-//! `component: client="on"` / `events:` blocks link and run on the server.
+//! Verifies that the server linker registers every server-side frame.ui
+//! bridge and none of the browser-only ones (gap UI-12: the compiler leaves
+//! browser functions out of server builds, so the server needs no stubs).
 //!
 //! Without these stubs, any WASM module compiled with a client-hydration
 //! component fails `Linker::instantiate` with
@@ -56,7 +56,7 @@ struct FunctionEntry {
     hosts: Vec<String>,
 }
 
-fn load_browser_ui_entries() -> Vec<FunctionEntry> {
+fn load_ui_entries() -> Vec<FunctionEntry> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let registry_path = manifest_dir.join("../foundation/spec/platform/function-registry.toml");
     let text = std::fs::read_to_string(&registry_path)
@@ -65,9 +65,23 @@ fn load_browser_ui_entries() -> Vec<FunctionEntry> {
     registry
         .functions
         .into_iter()
-        .filter(|f| {
-            UI_CATEGORIES.contains(&f.category.as_str()) && f.hosts.iter().any(|h| h == "browser")
-        })
+        .filter(|f| UI_CATEGORIES.contains(&f.category.as_str()))
+        .collect()
+}
+
+/// The frame.ui bridges the server implements (hosts include "server").
+fn load_server_ui_entries() -> Vec<FunctionEntry> {
+    load_ui_entries()
+        .into_iter()
+        .filter(|f| f.hosts.iter().any(|h| h == "server"))
+        .collect()
+}
+
+/// The frame.ui bridges only the browser implements (hosts = ["browser"]).
+fn load_browser_only_ui_entries() -> Vec<FunctionEntry> {
+    load_ui_entries()
+        .into_iter()
+        .filter(|f| !f.hosts.is_empty() && f.hosts.iter().all(|h| h == "browser"))
         .collect()
 }
 
@@ -150,16 +164,14 @@ fn generate_probe_module(entries: &[FunctionEntry]) -> String {
     wat
 }
 
+/// Every frame.ui bridge the registry gives the server links and runs.
 #[test]
-fn ui_stubs_cover_browser_side_bridge() {
-    let entries = load_browser_ui_entries();
+fn server_ui_bridges_link_and_run() {
+    let entries = load_server_ui_entries();
     assert!(
-        entries.len() >= 50,
-        "Expected at least 50 browser-side UI bridge entries in function-registry.toml \
-         (categories {:?}, hosts containing \"browser\") — found {}. \
-         If the registry changed, review load_browser_ui_entries().",
-        UI_CATEGORIES,
-        entries.len()
+        !entries.is_empty(),
+        "Expected server-side UI bridge entries in function-registry.toml (categories {:?})",
+        UI_CATEGORIES
     );
 
     let wat = generate_probe_module(&entries);
@@ -181,8 +193,7 @@ fn ui_stubs_cover_browser_side_bridge() {
     let instance = linker.instantiate(&mut store, &module).unwrap_or_else(|e| {
         panic!(
             "Failed to instantiate UI WAT module with {} imports: {}\n\
-             A browser-side `_ui_*` or `_storage_*` host stub is missing or \
-             has the wrong signature. Add it to src/bridge_ui_stubs.rs.",
+             A server-side `_ui_*` bridge is missing or has the wrong signature.",
             entries.len(),
             e
         )
@@ -199,8 +210,36 @@ fn ui_stubs_cover_browser_side_bridge() {
     }
     assert!(
         trapped.is_empty(),
-        "{} browser-side UI stub(s) trapped when called on the server:\n{}",
+        "{} server-side UI bridge(s) trapped:\n{}",
         trapped.len(),
         trapped.join("\n")
+    );
+}
+
+/// Gap UI-12: a browser function is a compile error in a server build, so
+/// the server has no stub for any browser-only frame.ui bridge.
+// Updated: convergence decision lib-ui UI-12 — this test used to require a
+// server stub for every browser-side bridge.
+#[test]
+fn browser_only_ui_bridges_have_no_server_stub() {
+    let entries = load_browser_only_ui_entries();
+    assert!(
+        entries.len() >= 40,
+        "Expected at least 40 browser-only UI bridge entries in function-registry.toml — found {}",
+        entries.len()
+    );
+    let engine = Engine::default();
+    let linker = create_linker(&engine).expect("create_linker should succeed");
+    let router = Arc::new(Router::new());
+    let mut store = Store::new(&engine, WasmState::new(router));
+    let stubbed: Vec<&str> = entries
+        .iter()
+        .filter(|e| linker.get(&mut store, &e.module, &e.name).is_some())
+        .map(|e| e.name.as_str())
+        .collect();
+    assert!(
+        stubbed.is_empty(),
+        "browser-only frame.ui bridges with a server stub: {}",
+        stubbed.join(", ")
     );
 }
