@@ -5,6 +5,24 @@ All notable changes to Clean Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.147] — ui library slice (gaps UI-03, UI-12)
+
+Pairs with frame.ui 4.0.0 and clean-language-compiler-old 0.33.227.
+
+### Changed
+
+- `public/` is the web root: a GET or HEAD for a path no route matches is
+  answered from `public/` (`public/css/main.css` at `/css/main.css`); the
+  `/public/...` mount is gone (gap UI-03).
+
+### Removed
+
+- The no-op stubs of every browser-only frame.ui bridge (`_ui_add_class`,
+  `_storage_local_get`, `_ui_toast`, ...) and of the bridges the ui library
+  removed. A browser function reached from server code is a compile error
+  (BRIDGE-HOST-MISMATCH), and the compiler leaves component handlers out of
+  server modules, so a server module imports none (gap UI-12).
+
 ## [1.9.146] — error pages (gap SRV-50)
 
 Pairs with frame.server 3.1.0, frame.ui 3.5.0 and
