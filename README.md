@@ -86,25 +86,24 @@ Create a simple Clean Language application:
 
 ```clean
 // hello.cln
-endpoints:
-	GET "/":
-		returns: json({
-			message: "Hello from Clean Server!",
-			timestamp: time.now()
-		})
+libraries: server
 
-	GET "/health":
-		returns: json({ status: "ok" })
+endpoints:
+	GET "/" :
+		return server.json({ message: "Hello from Clean Server!", timestamp: time.now() })
+
+	GET "/health" :
+		return server.json({ status: "ok" })
 ```
 
 Compile and run:
 
 ```bash
-# Compile with Clean Language compiler
-clean-compile hello.cln -o hello.wasm
+# Compile with the Clean Language compiler
+cln compile hello.cln -o hello.wasm
 
 # Run with Clean Server
-clean-server run hello.wasm
+clean-server hello.wasm
 ```
 
 Test the endpoints:
