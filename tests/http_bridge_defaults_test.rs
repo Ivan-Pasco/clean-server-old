@@ -1,23 +1,20 @@
-//! Regression tests for two Layer 2 HTTP host-bridge canary failures.
+//! Regression tests for Layer 2 HTTP host-bridge canary failures.
 //!
-//! Dev-queue fingerprints closed by this test:
+//! Dev-queue fingerprint closed by this test:
 //!   - cad339dfa7d6fd93  CANARY-HTTP-RESP-HEADERS-INIT-001  (server)
-//!   - 5e491149f7c40521  CANARY-HTTP-BUILD-QUERY-001        (server)
+//!
+//! (The `http_build_query` tests for CANARY-HTTP-BUILD-QUERY-001 were removed
+//! with the bridge itself: decision STD-29 dropped `http.buildQuery`.)
 //!
 //! Background
 //! ----------
-//! Both bugs live in `host-bridge/src/wasm_linker/http_client.rs`.
+//! The bug lives in `host-bridge/src/wasm_linker/http_client.rs`.
 //!
 //! 1) http.getResponseHeaders() called before any HTTP request should return
 //!    an empty string. The Layer 2 canary in the compiler
 //!    (`tests/cln/canaries/http_client.cln`) asserts `headers-len:0`. Before
 //!    the fix, `HttpLastResponse::default()` initialised `headers_json` to
 //!    `"{}"`, so the accessor returned a 2-byte string.
-//!
-//! 2) http.buildQuery(<query-string>) should return the query string
-//!    unchanged. The canary asserts `http.buildQuery("a=1&b=two") == "a=1&b=two"`.
-//!    Before the fix, the function assumed a JSON object input; any non-object
-//!    (including a plain query string) silently returned `""`.
 //!
 //! Test approach
 //! -------------
@@ -34,13 +31,11 @@ use std::sync::Arc;
 use wasmtime::{Engine, Module, Store};
 
 // Driver module:
-//   - imports the two functions under test (env::http_get_response_headers,
-//     env::http_build_query)
+//   - imports the function under test (env::http_get_response_headers)
 //   - exports a 4-page linear memory and mutable __heap_ptr global at 1024
 //     so the bridge's malloc-via-caller path can bump-allocate result strings
 //   - exports a `malloc` the bridge calls into to allocate results
-//   - exports `stamp_len` so the test can build length-prefixed input strings
-//   - exports `do_get_headers()` and `do_build_query(ptr, len)` forwarders
+//   - exports a `do_get_headers()` forwarder
 //
 // The bump allocator starts at address 1024 to leave a scratch region
 // [0..1024) for the test to place input strings without collision.
@@ -48,8 +43,6 @@ const DRIVER_WAT: &str = r#"
 (module
   (import "env" "http_get_response_headers"
     (func $get_headers (result i32)))
-  (import "env" "http_build_query"
-    (func $build_query (param i32 i32) (result i32)))
 
   (memory (export "memory") 4)
   (global $heap (export "__heap_ptr") (mut i32) (i32.const 1024))
@@ -67,11 +60,6 @@ const DRIVER_WAT: &str = r#"
 
   (func (export "do_get_headers") (result i32)
     (call $get_headers))
-
-  ;; do_build_query takes a raw (ptr,len) pair — the bridge reads with
-  ;; read_raw_string, which does not require a length prefix on the input.
-  (func (export "do_build_query") (param $ptr i32) (param $len i32) (result i32)
-    (call $build_query (local.get $ptr) (local.get $len)))
 )
 "#;
 
@@ -127,79 +115,6 @@ fn get_response_headers_before_any_request_returns_empty_string() {
         got, "",
         "http_get_response_headers must return \"\" (len 0) before any HTTP \
          request runs — canary CANARY-HTTP-RESP-HEADERS-INIT-001. Got: {:?}",
-        got
-    );
-}
-
-/// Regression guard for CANARY-HTTP-BUILD-QUERY-001.
-///
-/// A pre-formed query string must pass through unchanged. The canary asserts
-/// `http.buildQuery("a=1&b=two") == "a=1&b=two"`. The old implementation
-/// tried to parse the input as JSON, failed, and returned "".
-#[test]
-fn build_query_passes_through_preformed_query_string() {
-    let (_engine, instance, mut store) = build_driver();
-
-    // Place the raw input at address 16 — the bridge's read_raw_string does
-    // not require a length prefix, only (ptr, len).
-    let memory = instance.get_memory(&mut store, "memory").unwrap();
-    let input = "a=1&b=two";
-    let input_ptr = 16i32;
-    {
-        let buf = memory.data_mut(&mut store);
-        buf[input_ptr as usize..input_ptr as usize + input.len()].copy_from_slice(input.as_bytes());
-    }
-
-    let do_build = instance
-        .get_typed_func::<(i32, i32), i32>(&mut store, "do_build_query")
-        .expect("driver missing do_build_query export");
-    let out_ptr = do_build
-        .call(&mut store, (input_ptr, input.len() as i32))
-        .expect("http_build_query trapped");
-    assert!(out_ptr > 0, "http_build_query returned null pointer");
-
-    let buf = memory.data(&store);
-    let got = read_lp_string(buf, out_ptr as usize);
-    assert_eq!(
-        got, input,
-        "http_build_query(\"a=1&b=two\") must return the input unchanged — \
-         canary CANARY-HTTP-BUILD-QUERY-001. Got: {:?}",
-        got
-    );
-}
-
-/// Positive test: JSON object input still gets form-urlencoded correctly.
-/// The fix must not regress the existing object-encoding path.
-#[test]
-fn build_query_encodes_json_object_input() {
-    let (_engine, instance, mut store) = build_driver();
-
-    // Single-key object so key ordering does not matter for the assertion.
-    // Include a space to prove urlencoding is applied (space → '+').
-    let memory = instance.get_memory(&mut store, "memory").unwrap();
-    let input = r#"{"q":"hello world"}"#;
-    let input_ptr = 16i32;
-    {
-        let buf = memory.data_mut(&mut store);
-        buf[input_ptr as usize..input_ptr as usize + input.len()].copy_from_slice(input.as_bytes());
-    }
-
-    let do_build = instance
-        .get_typed_func::<(i32, i32), i32>(&mut store, "do_build_query")
-        .unwrap();
-    let out_ptr = do_build
-        .call(&mut store, (input_ptr, input.len() as i32))
-        .unwrap();
-    assert!(out_ptr > 0);
-
-    let buf = memory.data(&store);
-    let got = read_lp_string(buf, out_ptr as usize);
-    // form_urlencoded uses '+' for space (as opposed to http_encode_url which
-    // uses %20 per RFC 3986). This test locks that behaviour in.
-    assert_eq!(
-        got, "q=hello+world",
-        "http_build_query on JSON object input must form-urlencode key=value \
-         pairs. Got: {:?}",
         got
     );
 }

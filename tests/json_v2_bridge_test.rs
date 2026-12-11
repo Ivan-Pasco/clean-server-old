@@ -441,12 +441,76 @@ fn test_json_decode_v2_object_produces_4byte_header() {
 }
 
 #[test]
-fn test_json_decode_v2_invalid_returns_zero() {
+fn test_json_decode_v2_invalid_returns_failure_code() {
     let mut h = H::new();
-    // Malformed JSON — must return the 0 sentinel, not trap and not a valid
-    // boxed-Any pointer (D5, BOXED_ANY_ABI §6).
+    // Malformed JSON — must return a negative failure code, not trap and not
+    // a valid boxed-Any pointer (D5, BOXED_ANY_ABI §6).
+    // Updated: convergence decision 03-stdlib-state-async-testing.md STD-43 —
+    // failures return -6..=-10 (RUN006..RUN010) instead of the 0 sentinel.
     let ptr = h.decode("{not: json");
-    assert_eq!(ptr, 0, "decode of invalid JSON must return 0 sentinel");
+    assert_eq!(
+        ptr, -9,
+        "a key that is not a string is RUN009 (invalid structure)"
+    );
+}
+
+/// Each kind of failure has its own code (RUN006..RUN010, decision STD-43).
+#[test]
+fn test_json_decode_v2_failure_codes() {
+    let mut h = H::new();
+    let cases: &[(&str, i32)] = &[
+        ("tru", -6),
+        ("", -6),
+        ("[.5]", -7),
+        ("[+1]", -7),
+        ("[-]", -7),
+        ("[01]", -7),
+        (r#"["\x"]"#, -8),
+        ("[1,]", -9),
+        ("[1 2]", -9),
+        (r#"{"a" 1}"#, -9),
+        ("[1]x", -9),
+        ("[", -9),
+    ];
+    for (src, want) in cases {
+        assert_eq!(h.decode(src), *want, "decode({src:?})");
+    }
+    let deep = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+    assert_eq!(h.decode(&deep(1001)), -10, "1001 levels is RUN010");
+    assert!(h.decode(&deep(1000)) > 0, "1000 levels parse (STD-43)");
+}
+
+/// Input that is not valid UTF-8 is an invalid string (RUN008).
+#[test]
+fn test_json_decode_v2_non_utf8_is_invalid_string() {
+    let mut h = H::new();
+    let bytes = b"[\"\xff\"]";
+    let ptr = h.alloc(bytes.len() as i32);
+    h.mem_write(ptr as usize, bytes);
+    let out = h
+        .decode
+        .call(&mut h.store, (ptr, bytes.len() as i32))
+        .unwrap();
+    assert_eq!(out, -8);
+}
+
+/// 1000 levels decode and encode on a thread with a 2 MB stack (a tokio
+/// worker's size): parsing, the boxed-Any writer and reader, serializing and
+/// dropping the parsed value must not overflow it.
+#[test]
+fn test_json_v2_1000_levels_on_a_2mb_stack() {
+    std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(|| {
+            let mut h = H::new();
+            let src = format!("{}{}", r#"{"a":["#.repeat(500), "]}".repeat(500));
+            let ptr = h.decode(&src);
+            assert!(ptr > 0, "1000 mixed levels must decode, got {ptr}");
+            assert_eq!(h.encode(ptr), src);
+        })
+        .unwrap()
+        .join()
+        .expect("deep JSON overflowed a 2 MB stack");
 }
 
 #[test]
@@ -532,7 +596,9 @@ fn test_json_v2_jsontestsuite_spot_check() {
         assert_eq!(re, via_serde, "roundtrip mismatch for {}", src);
     }
 
-    // n_* invalid — must produce the 0-sentinel per D5.
+    // n_* invalid — must produce a failure code per D5.
+    // Updated: convergence decision 03-stdlib-state-async-testing.md STD-43 —
+    // the failure result is a code in -10..=-6, no longer the 0 sentinel.
     let invalid: &[&str] = &[
         r#"{"#,
         r#"[1,]"#,
@@ -542,10 +608,11 @@ fn test_json_v2_jsontestsuite_spot_check() {
     ];
     for src in invalid {
         let ptr = h.decode(src);
-        assert_eq!(
-            ptr, 0,
-            "invalid input {:?} should return 0, got {}",
-            src, ptr
+        assert!(
+            (-10..=-6).contains(&ptr),
+            "invalid input {:?} should return a code in -10..=-6, got {}",
+            src,
+            ptr
         );
     }
 }

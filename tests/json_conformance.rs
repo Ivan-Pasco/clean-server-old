@@ -5,15 +5,16 @@
 //! `tests/json_conformance_baseline.txt`.
 //!
 //! Categories per Nicolas Seriot's JSONTestSuite naming convention:
-//!   `y_*` — MUST decode (non-zero pointer)
-//!   `n_*` — MUST reject (0 sentinel)
-//!   `i_*` — implementation-defined; logged but not gated
+//!   `y_*` — MUST decode (a positive pointer)
+//!   `n_*` — MUST reject with a failure code in -10..=-6 (RUN006..RUN010)
+//!   `i_*` — implementation-defined; pinned by the baseline (decision STD-50)
 //!
 //! Baseline file format is one line per file:
 //!   `<filename> <outcome>`
-//! where outcome is one of `pass`, `reject`, `skip`. A commit that regresses
-//! any y_* pass or n_* reject compared to the baseline fails the test.
-//! i_* deltas print a warning only.
+//! where outcome is one of `pass`, `reject`, `skip`. A commit that changes
+//! any outcome compared to the baseline fails the test, and so does a
+//! fixture missing from the baseline (decision STD-50): an i_* change must
+//! be a decided change, recorded in the baseline in the same commit.
 //!
 //! The corpus is imported as a git submodule. If the submodule is absent
 //! (e.g. a checkout without `submodules: recursive`), the test fails, so it
@@ -75,21 +76,22 @@ impl Harness {
         }
     }
 
-    fn decode_bytes(&mut self, bytes: &[u8]) -> i32 {
+    /// The bridge result, or `None` when the call trapped.
+    fn decode_bytes(&mut self, bytes: &[u8]) -> Option<i32> {
         self.reset_heap.call(&mut self.store, ()).unwrap();
         let len = bytes.len() as i32;
         let ptr = self.malloc.call(&mut self.store, len).unwrap();
         let memory = self.instance.get_memory(&mut self.store, "memory").unwrap();
         memory.data_mut(&mut self.store)[ptr as usize..ptr as usize + bytes.len()]
             .copy_from_slice(bytes);
-        self.decode.call(&mut self.store, (ptr, len)).unwrap_or(0)
+        self.decode.call(&mut self.store, (ptr, len)).ok()
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Outcome {
-    Pass,   // decode returned non-zero
-    Reject, // decode returned 0 sentinel
+    Pass,   // decode returned a pointer (> 0)
+    Reject, // decode returned a failure (<= 0) or trapped
     Skip,   // file could not be read or is non-UTF-8 and we chose to skip
 }
 
@@ -118,9 +120,11 @@ fn corpus_available() -> bool {
             .unwrap_or(false)
 }
 
-fn run_corpus() -> BTreeMap<String, Outcome> {
+/// Per fixture: its outcome and the raw bridge result (`None`: trapped).
+fn run_corpus() -> (BTreeMap<String, Outcome>, BTreeMap<String, Option<i32>>) {
     let mut h = Harness::new();
     let mut results = BTreeMap::new();
+    let mut raw = BTreeMap::new();
     let entries = fs::read_dir(corpus_dir()).expect("read corpus dir");
     for entry in entries {
         let entry = entry.unwrap();
@@ -129,26 +133,29 @@ fn run_corpus() -> BTreeMap<String, Outcome> {
             continue;
         }
         let name = path.file_name().unwrap().to_string_lossy().to_string();
-        let outcome = classify(&mut h, &path);
-        results.insert(name, outcome);
+        let (outcome, result) = classify(&mut h, &path);
+        results.insert(name.clone(), outcome);
+        raw.insert(name, result);
     }
-    results
+    (results, raw)
 }
 
-fn classify(h: &mut Harness, path: &Path) -> Outcome {
+fn classify(h: &mut Harness, path: &Path) -> (Outcome, Option<i32>) {
     let Ok(bytes) = fs::read(path) else {
-        return Outcome::Skip;
+        return (Outcome::Skip, None);
     };
     // Non-UTF-8 fixtures (i_string_UTF-16*.json, n_*_invalid-utf-8*.json) are
     // passed through raw so the bridge exercises its own UTF-8 validation.
     // serde_json (behind the bridge) rejects invalid UTF-8 payloads, which is
     // the correct behaviour for n_* fixtures.
-    let ptr = h.decode_bytes(&bytes);
-    if ptr == 0 {
-        Outcome::Reject
-    } else {
-        Outcome::Pass
-    }
+    let result = h.decode_bytes(&bytes);
+    // Updated: convergence decision 03-stdlib-state-async-testing.md STD-43 —
+    // a failure is a negative code now, so reject means result <= 0.
+    let outcome = match result {
+        Some(ptr) if ptr > 0 => Outcome::Pass,
+        _ => Outcome::Reject,
+    };
+    (outcome, result)
 }
 
 fn read_baseline() -> BTreeMap<String, Outcome> {
@@ -200,8 +207,21 @@ fn json_conformance_baseline_matches() {
         corpus_dir().display()
     );
 
-    let results = run_corpus();
+    let (results, raw) = run_corpus();
     let baseline = read_baseline();
+
+    // Every n_* rejection is a failure code, never a trap or the old 0.
+    let bad_codes: Vec<String> = raw
+        .iter()
+        .filter(|(name, _)| category(name) == Some('n'))
+        .filter(|(_, r)| !matches!(r, Some(c) if (-10..=-6).contains(c)))
+        .map(|(name, r)| format!("{name}: {r:?}"))
+        .collect();
+    assert!(
+        bad_codes.is_empty(),
+        "n_* fixtures must return a failure code in -10..=-6 (RUN006..RUN010):\n  {}",
+        bad_codes.join("\n  ")
+    );
 
     // If no baseline exists yet, print a suggested one and fail so the
     // developer commits it deliberately.
@@ -228,10 +248,10 @@ fn json_conformance_baseline_matches() {
         );
     }
 
-    // Compare per-file. Gate on y_* and n_*; warn on i_*.
+    // Compare per-file. Every category is gated (decision STD-50).
     let mut y_regressions = Vec::new();
     let mut n_regressions = Vec::new();
-    let mut i_warnings = Vec::new();
+    let mut i_regressions = Vec::new();
     let mut new_files = Vec::new();
 
     for (name, actual) in &results {
@@ -249,31 +269,34 @@ fn json_conformance_baseline_matches() {
                 match cat {
                     'y' => y_regressions.push(msg),
                     'n' => n_regressions.push(msg),
-                    'i' => i_warnings.push(msg),
+                    'i' => i_regressions.push(msg),
                     _ => {}
                 }
             }
         }
     }
 
-    for w in &i_warnings {
-        eprintln!("::warning::i_* delta: {}", w);
-    }
-    for (name, actual) in &new_files {
-        eprintln!(
-            "::warning::new fixture not in baseline: {} → {}",
-            name,
-            actual.as_str()
-        );
-    }
-
-    if !y_regressions.is_empty() || !n_regressions.is_empty() {
+    if !y_regressions.is_empty()
+        || !n_regressions.is_empty()
+        || !i_regressions.is_empty()
+        || !new_files.is_empty()
+    {
         let mut msg = String::from("JSONTestSuite conformance regression:\n");
         for r in &y_regressions {
             msg.push_str(&format!("  [y_] {}\n", r));
         }
         for r in &n_regressions {
             msg.push_str(&format!("  [n_] {}\n", r));
+        }
+        for r in &i_regressions {
+            msg.push_str(&format!("  [i_] {}\n", r));
+        }
+        for (name, actual) in &new_files {
+            msg.push_str(&format!(
+                "  [new] {} → {} (not in the baseline)\n",
+                name,
+                actual.as_str()
+            ));
         }
         panic!("{}", msg);
     }

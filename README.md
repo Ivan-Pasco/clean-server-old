@@ -475,11 +475,14 @@ Current baseline (318 fixtures):
 | Category | Result | Meaning |
 |----------|--------|---------|
 | `y_*`    | 95/95 pass    | Every well-formed JSON parses successfully |
-| `n_*`    | 188/188 reject | Every malformed JSON returns the 0 sentinel |
-| `i_*`    | 5 pass / 30 reject / 0 skip | Implementation-defined; logged only |
+| `n_*`    | 188/188 reject | Every malformed JSON returns a failure code in -10..=-6 (RUN006..RUN010) |
+| `i_*`    | 6 pass / 29 reject / 0 skip | Implementation-defined; pinned by the baseline |
 
-A commit that lowers the `y_*` pass count or the `n_*` reject count fails
-CI. `i_*` deltas print warnings but do not gate.
+Any outcome that differs from the baseline fails CI, `i_*` included, and so
+does a fixture missing from the baseline (decision STD-50). An `i_*` change
+must be a decided change. `tests/json_roundtrip_property_test.rs` checks
+that decode(encode(decode(x))) equals decode(x) for every `y_*` fixture and
+for seeded random values (decision STD-51).
 
 To refresh the baseline after an intentional bridge change:
 

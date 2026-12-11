@@ -62,6 +62,8 @@ TIER2_FILES=(
   integer_i64_abi_test.rs
   library_bridges_test.rs
   binary_bridges_test.rs
+  file_failure_bridge_test.rs
+  json_roundtrip_property_test.rs
 )
 
 TIER3_FILES=(

@@ -5,6 +5,39 @@ All notable changes to Clean Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.150] — JSON failure codes, file failures (convergence slice L3)
+
+### Changed
+
+- `_json_decode_v2` returns a negative failure code instead of `0`: `-6`
+  malformed (RUN006), `-7` invalid number (RUN007), `-8` invalid string or
+  text that is not UTF-8 (RUN008), `-9` invalid structure (RUN009), `-10`
+  nesting deeper than 1000 levels (RUN010). The depth limit is 1000 levels
+  of combined array/object nesting (decision STD-43); deep input runs on a
+  grown stack, so 1000 levels are safe on a 2 MB worker thread. Number
+  parsing is exact (`float_roundtrip`).
+- `file_read` returns the null pointer `0` on any failure (missing,
+  unreadable, path not readable, not UTF-8); an existing empty file still
+  reads as `""` (decisions ERR-13, STD-25).
+- `file_delete` of a path where no file exists does nothing and returns `1`
+  (decision STD-24).
+- JSONTestSuite conformance: an `i_*` outcome that differs from the baseline,
+  or a fixture missing from it, fails the test (decision STD-50);
+  `i_structure_500_nested_arrays.json` now parses. Every `n_*` rejection must
+  be a code in -10..=-6.
+
+### Added
+
+- `tests/json_roundtrip_property_test.rs`: decode(encode(decode(x))) equals
+  decode(x) through the real bridges for every `y_*` fixture and 400 seeded
+  random values (decision STD-51).
+- `tests/file_failure_bridge_test.rs`.
+
+### Removed
+
+- The `http_build_query` bridge (decision STD-29; `http.buildQuery` left the
+  compiler in 0.33.232).
+
 ## [1.9.149] — startup order tests
 
 ### Added

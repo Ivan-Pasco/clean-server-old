@@ -134,6 +134,7 @@ jobs:
           - integer_i64_abi_test
           - library_bridges_test
           - binary_bridges_test
+          - file_failure_bridge_test
     steps:
       - uses: actions/checkout@v4
 
@@ -367,6 +368,10 @@ jobs:
 
       - name: cargo test --test json_conformance
         run: cargo test --test json_conformance -- --nocapture
+
+      # Round-trip property test (decision STD-51): needs the y_* corpus.
+      - name: cargo test --test json_roundtrip_property_test
+        run: cargo test --test json_roundtrip_property_test
 
   # ---------------------------------------------------------------
   # T3 · Spec compliance (registry ↔ implementation, full run — was skipped)

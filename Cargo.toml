@@ -1,6 +1,6 @@
 [package]
 name = "clean-server"
-version = "1.9.149"
+version = "1.9.150"
 edition = "2024"
 authors = ["Ivan Pasco"]
 license = "MIT OR Apache-2.0"
@@ -25,7 +25,7 @@ path = "src/lib.rs"
 # Core dependencies
 tokio = { version = "1.35", features = ["full"] }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0", features = ["preserve_order"] }
+serde_json = { version = "1.0", features = ["preserve_order", "unbounded_depth", "float_roundtrip"] }
 anyhow = "1.0"
 thiserror = "1.0"
 async-trait = "0.1"

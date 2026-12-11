@@ -9,7 +9,7 @@
 //! These are Layer 2: every host (clean-server, clean-runner) links the same
 //! implementation. All functions are generic over `WasmStateCore`.
 
-use super::helpers::{read_raw_string, write_string_to_caller};
+use super::helpers::{read_raw_bytes, read_raw_string, write_string_to_caller};
 use super::state::WasmStateCore;
 use crate::error::BridgeResult;
 use tracing::{debug, error};
@@ -110,7 +110,9 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
                     panic!("_json_encode_v2: malformed boxed-Any: {}", e);
                 }
             };
-            let encoded = serde_json::to_string(&value).unwrap_or_else(|_| "null".to_string());
+            let encoded = on_deep_stack(json_value_depth(&value), move || {
+                serde_json::to_string(&value).unwrap_or_else(|_| "null".to_string())
+            });
             write_string_to_caller(&mut caller, &encoded)
         },
     )?;
@@ -129,8 +131,9 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
                     panic!("_json_encode_pretty_v2: malformed boxed-Any: {}", e);
                 }
             };
-            let encoded =
-                serde_json::to_string_pretty(&value).unwrap_or_else(|_| "null".to_string());
+            let encoded = on_deep_stack(json_value_depth(&value), move || {
+                serde_json::to_string_pretty(&value).unwrap_or_else(|_| "null".to_string())
+            });
             write_string_to_caller(&mut caller, &encoded)
         },
     )?;
@@ -139,23 +142,29 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
         "env",
         "_json_decode_v2",
         |mut caller: Caller<'_, S>, bytes_ptr: i32, len: i32| -> anyhow::Result<i32> {
-            let json_str = match read_raw_string(&mut caller, bytes_ptr, len) {
-                Some(s) => s,
-                None => return Ok(0), // sentinel: parse failure per BOXED_ANY_ABI §6
-            };
-            let value: serde_json::Value = match serde_json::from_str(&json_str) {
-                Ok(v) => v,
-                Err(e) => {
-                    debug!("_json_decode_v2: parse error: {}", e);
-                    return Ok(0);
+            // Failures return a negative code, -6..=-10 for RUN006..RUN010
+            // (BOXED_ANY_ABI §6, decision STD-43); the compiled code raises it.
+            let bytes = match read_raw_bytes(&mut caller, bytes_ptr, len) {
+                Some(b) => b,
+                None => {
+                    debug!("_json_decode_v2: input out of bounds");
+                    return Ok(-JSON_PARSE_ERROR);
                 }
             };
-            // A failed allocation is not a parse failure: the call traps
-            // (MEMORY_MODEL.md "Memory Growth"), it never returns the 0
-            // sentinel that `onError` would catch as invalid JSON.
-            write_boxed_any_recursive(&mut caller, &value).map_err(|e| {
-                error!("_json_decode_v2: allocation failure: {}", e);
-                e
+            // Parsing, writing the boxed tree and dropping the parsed value
+            // all recurse once per level: deep input runs on a grown stack.
+            on_deep_stack(json_nesting_depth(&bytes), || {
+                let value = match parse_json_text(&bytes) {
+                    Ok(v) => v,
+                    Err(code) => return Ok(-code),
+                };
+                // A failed allocation is not a parse failure: the call traps
+                // (MEMORY_MODEL.md "Memory Growth"), it never returns a failure
+                // code that `onError` would catch as invalid JSON.
+                write_boxed_any_recursive(&mut caller, &value).map_err(|e| {
+                    error!("_json_decode_v2: allocation failure: {}", e);
+                    e
+                })
             })
         },
     )?;
@@ -173,6 +182,162 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
 
     Ok(())
 }
+// ============================================================================
+// JSON parsing for `_json_decode_v2`: failure codes and the depth limit.
+// ============================================================================
+
+/// RUN006: malformed JSON (no more specific code applies).
+pub const JSON_PARSE_ERROR: i32 = 6;
+/// RUN007: invalid number.
+pub const JSON_INVALID_NUMBER: i32 = 7;
+/// RUN008: invalid string, including input that is not valid UTF-8.
+pub const JSON_INVALID_STRING: i32 = 8;
+/// RUN009: invalid structure.
+pub const JSON_INVALID_STRUCTURE: i32 = 9;
+/// RUN010: nesting deeper than [`JSON_MAX_DEPTH`].
+pub const JSON_TOO_DEEP: i32 = 10;
+
+/// The deepest combined array/object nesting `json.decode` accepts on every
+/// host (decision STD-43).
+pub const JSON_MAX_DEPTH: usize = 1000;
+
+/// The deepest `[`/`{` nesting of `text`, counting only brackets outside
+/// strings. Stops counting once the depth passes `JSON_MAX_DEPTH`.
+pub fn json_nesting_depth(text: &[u8]) -> usize {
+    let (mut depth, mut max) = (0usize, 0usize);
+    let (mut in_string, mut escaped) = (false, false);
+    for &b in text {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                depth += 1;
+                if depth > max {
+                    max = depth;
+                    if max > JSON_MAX_DEPTH {
+                        return max;
+                    }
+                }
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    max
+}
+
+/// Nesting up to this depth runs on the caller's stack.
+const SHALLOW_DEPTH: usize = 64;
+
+/// Run `f` on a stack big enough for `depth` levels of recursive JSON work
+/// (serde_json parse/serialize/drop and the boxed-Any walkers). Shallow
+/// values run in place; deeper ones get a fresh stack segment, so 1000
+/// levels are safe on a 2 MB tokio worker thread.
+pub fn on_deep_stack<R>(depth: usize, f: impl FnOnce() -> R) -> R {
+    if depth <= SHALLOW_DEPTH {
+        f()
+    } else {
+        stacker::grow((1 << 20) + depth.min(JSON_MAX_DEPTH + 1) * 64 * 1024, f)
+    }
+}
+
+/// The array/object nesting depth of a parsed value (iterative).
+fn json_value_depth(value: &serde_json::Value) -> usize {
+    let mut max = 0;
+    let mut stack = vec![(value, 0usize)];
+    while let Some((v, d)) = stack.pop() {
+        let children: Box<dyn Iterator<Item = &serde_json::Value>> = match v {
+            serde_json::Value::Array(a) => Box::new(a.iter()),
+            serde_json::Value::Object(o) => Box::new(o.values()),
+            _ => continue,
+        };
+        max = max.max(d + 1);
+        stack.extend(children.map(|c| (c, d + 1)));
+    }
+    max
+}
+
+/// Parse `bytes` as one JSON text, or give the failure code (6..=10).
+/// Nesting is checked first, so serde_json runs without its recursion limit
+/// and up to `JSON_MAX_DEPTH` levels parse.
+pub fn parse_json_text(bytes: &[u8]) -> Result<serde_json::Value, i32> {
+    let text = match std::str::from_utf8(bytes) {
+        Ok(t) => t,
+        Err(e) => {
+            debug!("_json_decode_v2: input is not UTF-8: {}", e);
+            return Err(JSON_INVALID_STRING);
+        }
+    };
+    if json_nesting_depth(bytes) > JSON_MAX_DEPTH {
+        debug!("_json_decode_v2: nesting deeper than {}", JSON_MAX_DEPTH);
+        return Err(JSON_TOO_DEEP);
+    }
+    let mut de = serde_json::Deserializer::from_str(text);
+    de.disable_recursion_limit();
+    let parsed = serde::Deserialize::deserialize(&mut de).and_then(|v: serde_json::Value| {
+        de.end()?;
+        Ok(v)
+    });
+    parsed.map_err(|e| {
+        debug!("_json_decode_v2: parse error: {}", e);
+        json_error_code(&e, text)
+    })
+}
+
+/// The JSON failure code (6..=10 for RUN006..RUN010) of a serde_json error.
+/// `text` is the input, used to look at the character where parsing stopped.
+pub fn json_error_code(err: &serde_json::Error, text: &str) -> i32 {
+    let m = err.to_string();
+    if m.contains("recursion limit") {
+        return JSON_TOO_DEEP;
+    }
+    if m.contains("number") {
+        return JSON_INVALID_NUMBER; // invalid number, number out of range
+    }
+    if m.contains("key must be")
+        || m.contains("trailing")
+        || m.contains("expected `")
+        || m.contains("EOF while parsing a list")
+        || m.contains("EOF while parsing an object")
+    {
+        return JSON_INVALID_STRUCTURE;
+    }
+    if m.contains("string")
+        || m.contains("escape")
+        || m.contains("unicode")
+        || m.contains("surrogate")
+        || m.contains("control character")
+    {
+        return JSON_INVALID_STRING;
+    }
+    if m.contains("expected value") || m.contains("EOF while parsing a value") {
+        // `.5`, `+1`, `-` : a number that is malformed at its first character;
+        // `-`, `1e`, `1.` at the end of the text: a number cut short
+        if let Some(c) = char_at(text, err.line(), err.column()) {
+            if "+-.0123456789eE".contains(c) {
+                return JSON_INVALID_NUMBER;
+            }
+        }
+    }
+    JSON_PARSE_ERROR
+}
+
+/// The character at serde_json's 1-based `line` / `column` (the column
+/// counts characters, and names the character where parsing stopped).
+fn char_at(text: &str, line: usize, column: usize) -> Option<char> {
+    let l = text.split('\n').nth(line.checked_sub(1)?)?;
+    l.chars().nth(column.checked_sub(1)?)
+}
+
 // ============================================================================
 // Boxed-Any ↔ serde_json::Value marshalling for v2 JSON bridges.
 // See foundation/spec/platform/BOXED_ANY_ABI.md §3 for the wire format.
@@ -296,6 +461,14 @@ fn read_boxed_any_recursive<S: WasmStateCore>(
     caller: &mut Caller<'_, S>,
     ptr: i32,
 ) -> Result<serde_json::Value, String> {
+    // A tree of any depth: grow the stack in 1 MB segments as needed.
+    stacker::maybe_grow(128 * 1024, 1 << 20, || read_boxed_any_level(caller, ptr))
+}
+
+fn read_boxed_any_level<S: WasmStateCore>(
+    caller: &mut Caller<'_, S>,
+    ptr: i32,
+) -> Result<serde_json::Value, String> {
     let (tag, val_bytes) = read_boxed_value_bytes(caller, ptr)?;
     match tag {
         0 => Ok(serde_json::Value::Null),
@@ -377,6 +550,13 @@ const BYTES_HAVE_NO_JSON: &str = "a bytes value has no JSON form";
 /// payloads use the JSON-tree fragment layout to match __json_from_cln_list /
 /// __json_from_cln_pairs byte-for-byte.
 fn write_boxed_any_recursive<S: WasmStateCore>(
+    caller: &mut Caller<'_, S>,
+    value: &serde_json::Value,
+) -> anyhow::Result<i32> {
+    stacker::maybe_grow(128 * 1024, 1 << 20, || write_boxed_any_level(caller, value))
+}
+
+fn write_boxed_any_level<S: WasmStateCore>(
     caller: &mut Caller<'_, S>,
     value: &serde_json::Value,
 ) -> anyhow::Result<i32> {
@@ -481,4 +661,66 @@ fn write_boxed_any_recursive<S: WasmStateCore>(
         .write(&mut *caller, box_ptr as usize, &buf)
         .map_err(|e| anyhow::anyhow!("box write failed: {}", e))?;
     Ok(box_ptr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn code(text: &str) -> i32 {
+        match parse_json_text(text.as_bytes()) {
+            Ok(v) => panic!("{text:?} parsed as {v}"),
+            Err(c) => c,
+        }
+    }
+
+    #[test]
+    fn failure_codes_follow_the_kind_of_error() {
+        for t in ["[.5]", "[+1]", "[-]", "[01]", "-", ".5", "1e", "[1.]"] {
+            assert_eq!(code(t), JSON_INVALID_NUMBER, "{t}");
+        }
+        for t in [r#"["\x"]"#, "[\"a", "\"\u{1}\"", r#"["\uD800x"]"#] {
+            assert_eq!(code(t), JSON_INVALID_STRING, "{t}");
+        }
+        assert_eq!(
+            parse_json_text(b"[\"\xff\"]").unwrap_err(),
+            JSON_INVALID_STRING
+        );
+        for t in ["[1,]", "[1 2]", r#"{"a" 1}"#, "[1]x", "[", "{", "{1:2}"] {
+            assert_eq!(code(t), JSON_INVALID_STRUCTURE, "{t}");
+        }
+        for t in ["tru", "", "   ", "undefined", "'x'"] {
+            assert_eq!(code(t), JSON_PARSE_ERROR, "{t:?}");
+        }
+    }
+
+    #[test]
+    fn depth_limit_is_1000_levels() {
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(depth_limit_checks)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn parse_deep(text: &str) -> Result<(), i32> {
+        on_deep_stack(json_nesting_depth(text.as_bytes()), || {
+            parse_json_text(text.as_bytes()).map(drop)
+        })
+    }
+
+    fn depth_limit_checks() {
+        let code = |t: &str| parse_deep(t).unwrap_err();
+        let deep = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        assert!(parse_deep(&deep(1000)).is_ok());
+        assert_eq!(code(&deep(1001)), JSON_TOO_DEEP);
+        let mixed = format!("{}1{}", r#"{"a":["#.repeat(500), "]}".repeat(500));
+        assert!(parse_deep(&mixed).is_ok());
+        let mixed = format!("{}[]{}", r#"{"a":["#.repeat(500), "]}".repeat(500));
+        assert_eq!(code(&mixed), JSON_TOO_DEEP);
+        // Brackets inside strings do not count, escaped quotes included.
+        let s = format!(r#"["\"{}"]"#, "[".repeat(5000));
+        assert!(parse_deep(&s).is_ok());
+    }
 }

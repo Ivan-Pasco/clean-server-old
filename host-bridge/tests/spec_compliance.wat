@@ -167,7 +167,7 @@
   (import "env" "file_append" (func (param i32 i32 i32 i32) (result i32)))
 
   ;; =========================================
-  ;; HTTP CLIENT (22 functions)
+  ;; HTTP CLIENT (21 functions)
   ;; =========================================
   (import "env" "http_get" (func (param i32 i32) (result i32)))
   (import "env" "http_post" (func (param i32 i32 i32 i32) (result i32)))
@@ -190,7 +190,6 @@
   (import "env" "http_get_response_headers" (func (result i32)))
   (import "env" "http_encode_url" (func (param i32 i32) (result i32)))
   (import "env" "http_decode_url" (func (param i32 i32) (result i32)))
-  (import "env" "http_build_query" (func (param i32 i32) (result i32)))
 
   ;; =========================================
   ;; CRYPTO (7 functions)

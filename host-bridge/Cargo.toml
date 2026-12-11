@@ -10,7 +10,7 @@ description = "Host Bridge for Clean Language WASM Runtime"
 # Core dependencies
 tokio = { version = "1.35", features = ["full"] }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0", features = ["preserve_order"] }
+serde_json = { version = "1.0", features = ["preserve_order", "unbounded_depth", "float_roundtrip"] }
 anyhow = "1.0"
 thiserror = "1.0"
 async-trait = "0.1"
@@ -31,6 +31,8 @@ rand = "0.8"
 sha2 = "0.10"
 hex = "0.4"
 tracing = "0.1"
+# Deeply nested JSON (1000 levels) runs on a grown stack
+stacker = "0.1"
 
 # Crypto dependencies
 bcrypt = "0.15"

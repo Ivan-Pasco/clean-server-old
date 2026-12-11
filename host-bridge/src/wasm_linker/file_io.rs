@@ -474,6 +474,34 @@ fn append_file_with_parents(path: &str, content: &str) -> i32 {
     }
 }
 
+/// The text of the file at `path`, or `None` (logged) when it is missing,
+/// unreadable or not UTF-8 — `file_read` then returns the null pointer.
+fn read_text_file(path: &str) -> Option<String> {
+    match fs::read_to_string(path) {
+        Ok(contents) => Some(contents),
+        Err(e) => {
+            error!("file_read: Failed to read file '{}': {}", path, e);
+            None
+        }
+    }
+}
+
+/// Delete the file at `path`: 1 when it is gone afterwards (deleted, or no
+/// file was there), 0 (logged) on any other failure.
+fn delete_file(path: &str) -> i32 {
+    match fs::remove_file(path) {
+        Ok(_) => 1,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            debug!("file_delete: no file at '{}', nothing to do", path);
+            1
+        }
+        Err(e) => {
+            error!("file_delete: Failed to delete file '{}': {}", path, e);
+            0
+        }
+    }
+}
+
 /// Register all file I/O functions with the linker
 pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeResult<()> {
     // =========================================
@@ -482,7 +510,9 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
 
     // file_read - Read file contents
     // Signature: (path_ptr: i32, path_len: i32, _mode: i32) -> i32
-    // Returns: pointer to file contents as length-prefixed string
+    // Returns: pointer to the contents as a length-prefixed string, or the
+    // null pointer 0 when the file cannot be read (decision ERR-13): the
+    // compiled code raises the failure. An existing empty file reads as "".
     linker.func_wrap(
         "env",
         "file_read",
@@ -491,18 +521,15 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
                 Some(s) => s,
                 None => {
                     error!("file_read: Failed to read path");
-                    return write_string_to_caller(&mut caller, "");
+                    return 0;
                 }
             };
 
             debug!("file_read: path={}", path);
 
-            match fs::read_to_string(&path) {
-                Ok(contents) => write_string_to_caller(&mut caller, &contents),
-                Err(e) => {
-                    error!("file_read: Failed to read file '{}': {}", path, e);
-                    write_string_to_caller(&mut caller, "")
-                }
+            match read_text_file(&path) {
+                Some(contents) => write_string_to_caller(&mut caller, &contents),
+                None => 0,
             }
         },
     )?;
@@ -580,7 +607,8 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
 
     // file_delete - Delete a file
     // Signature: (path_ptr: i32, path_len: i32) -> i32 (boolean)
-    // Returns: 1 on success, 0 on failure
+    // Returns: 1 on success or when no file exists at the path (it does
+    // nothing then, decisions STD-24 / ERR-13), 0 on any other failure
     linker.func_wrap(
         "env",
         "file_delete",
@@ -595,13 +623,7 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
 
             debug!("file_delete: path={}", path);
 
-            match fs::remove_file(&path) {
-                Ok(_) => 1,
-                Err(e) => {
-                    error!("file_delete: Failed to delete file '{}': {}", path, e);
-                    0
-                }
-            }
+            delete_file(&path)
         },
     )?;
 
@@ -1174,6 +1196,55 @@ mod tests {
         let bad_path = blocker.join("child/log.txt");
         let result = append_file_with_parents(bad_path.to_str().unwrap(), "data");
         assert_eq!(result, 0);
+    }
+
+    // ---------- file_read / file_delete (decisions ERR-13, STD-24, STD-25) ----------
+
+    #[test]
+    fn file_read_missing_file_is_a_failure() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("missing.txt");
+        assert_eq!(read_text_file(path.to_str().unwrap()), None);
+    }
+
+    #[test]
+    fn file_read_existing_empty_file_is_empty_text() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("empty.txt");
+        fs::write(&path, "").unwrap();
+        assert_eq!(read_text_file(path.to_str().unwrap()), Some(String::new()));
+    }
+
+    #[test]
+    fn file_read_non_utf8_or_directory_is_a_failure() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("bin.dat");
+        fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+        assert_eq!(read_text_file(path.to_str().unwrap()), None);
+        assert_eq!(read_text_file(tmp.path().to_str().unwrap()), None);
+    }
+
+    #[test]
+    fn file_delete_missing_file_does_nothing_and_succeeds() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("missing.txt");
+        assert_eq!(delete_file(path.to_str().unwrap()), 1);
+    }
+
+    #[test]
+    fn file_delete_removes_an_existing_file() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("f.txt");
+        fs::write(&path, "x").unwrap();
+        assert_eq!(delete_file(path.to_str().unwrap()), 1);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn file_delete_other_failures_return_zero() {
+        // A directory is not a file: remove_file fails, and not with NotFound.
+        let tmp = TempDir::new().unwrap();
+        assert_eq!(delete_file(tmp.path().to_str().unwrap()), 0);
     }
 
     // ---------- _fs_write_bytes ----------
