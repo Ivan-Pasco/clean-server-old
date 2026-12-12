@@ -304,6 +304,26 @@ impl DatabaseDriver {
                         ))
                     })
                     .unwrap_or(Value::Null),
+                // NUMERIC / DECIMAL read as a number (data.md: `number`);
+                // sqlx decodes it only into a decimal crate, so the wire
+                // value is read here.
+                "NUMERIC" => {
+                    use sqlx::postgres::PgValueFormat;
+                    use sqlx::ValueRef;
+                    match row.try_get_raw(i) {
+                        Ok(raw) if !raw.is_null() => {
+                            let text = match raw.format() {
+                                PgValueFormat::Binary => {
+                                    raw.as_bytes().ok().and_then(pg_numeric_text)
+                                }
+                                PgValueFormat::Text => raw.as_str().ok().map(str::to_string),
+                            };
+                            text.map(|t| decimal_text_to_json(&t))
+                                .unwrap_or(Value::Null)
+                        }
+                        _ => Value::Null,
+                    }
+                }
                 _ => {
                     // Fallback: try to get as string
                     row.try_get::<String, _>(i)
@@ -731,12 +751,15 @@ impl DatabaseDriver {
                     .try_get::<f64, _>(i)
                     .map(|v| json!(v))
                     .unwrap_or(Value::Null),
-                "DECIMAL" | "NUMERIC" => {
-                    // Read as string to preserve precision
-                    row.try_get::<String, _>(i)
-                        .map(|v| json!(v))
-                        .unwrap_or(Value::Null)
-                }
+                // DECIMAL / NUMERIC read as a number (data.md: `number`).
+                // MySQL sends the value as its decimal text, which sqlx's
+                // String type check refuses, so it is read unchecked.
+                "DECIMAL" | "NUMERIC" => row
+                    .try_get_unchecked::<Option<String>, _>(i)
+                    .ok()
+                    .flatten()
+                    .map(|t| decimal_text_to_json(&t))
+                    .unwrap_or(Value::Null),
                 "VARCHAR" | "CHAR" | "TEXT" | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT" => row
                     .try_get::<String, _>(i)
                     .map(|v| json!(v))
@@ -911,6 +934,30 @@ impl DatabaseDriver {
 
         for param in params {
             query = Self::bind_param_sqlite(query, param);
+        }
+
+        // A write ending in `RETURNING` (SQLite 3.35+) answers its rows,
+        // as on PostgreSQL; the count and the new rowid come with them.
+        if mysql_sql::has_returning_clause(sql) {
+            use futures_util::TryStreamExt;
+            let mut stream = executor.fetch_many(query);
+            let mut rows = Vec::new();
+            let mut rows_affected = 0;
+            let mut last_insert_id = 0;
+            while let Some(item) = stream.try_next().await? {
+                match item {
+                    sqlx::Either::Left(done) => {
+                        rows_affected += done.rows_affected();
+                        last_insert_id = done.last_insert_rowid();
+                    }
+                    sqlx::Either::Right(row) => rows.push(Self::row_to_json_sqlite(&row)?),
+                }
+            }
+            return Ok(ExecuteResult {
+                rows_affected,
+                last_insert_id: Some(last_insert_id),
+                rows: Some(rows),
+            });
         }
 
         let result = query.execute(executor).await?;
@@ -2756,6 +2803,79 @@ pub fn split_sql_statements(sql: &str) -> Vec<String> {
     statements
 }
 
+/// A decimal's text (`"3"`, `"2.50"`, `"-0.125"`) as a JSON number: a whole
+/// value within the integer range as an integer, any other as a number,
+/// the way SQLite answers a NUMERIC column. NaN and infinities have no
+/// JSON form and read as null.
+fn decimal_text_to_json(text: &str) -> Value {
+    let text = text.trim();
+    let whole = match text.split_once('.') {
+        Some((int, frac)) if frac.bytes().all(|b| b == b'0') => int,
+        Some(_) => "",
+        None => text,
+    };
+    if !whole.is_empty() {
+        if let Ok(n) = whole.parse::<i64>() {
+            return json!(n);
+        }
+    }
+    match text.parse::<f64>() {
+        Ok(f) if f.is_finite() => json!(f),
+        _ => Value::Null,
+    }
+}
+
+/// PostgreSQL's binary NUMERIC as decimal text: `ndigits`, `weight`,
+/// `sign`, `dscale` (i16/u16 big-endian), then `ndigits` base-10000
+/// digits, the first worth 10000^weight. `None` for NaN, the infinities
+/// and malformed input.
+fn pg_numeric_text(bytes: &[u8]) -> Option<String> {
+    let word = |at: usize| -> Option<u16> {
+        bytes
+            .get(at..at + 2)
+            .map(|b| u16::from_be_bytes([b[0], b[1]]))
+    };
+    let ndigits = word(0)? as i16;
+    let weight = word(2)? as i16 as i32;
+    let sign = word(4)?;
+    if ndigits < 0 || (sign != 0x0000 && sign != 0x4000) {
+        return None;
+    }
+    let digits: Vec<u16> = (0..ndigits as usize)
+        .map(|k| word(8 + 2 * k))
+        .collect::<Option<_>>()?;
+    let digit = |i: i32| -> u16 {
+        if i >= 0 && (i as usize) < digits.len() {
+            digits[i as usize]
+        } else {
+            0
+        }
+    };
+    let mut out = String::new();
+    if sign == 0x4000 && digits.iter().any(|&d| d != 0) {
+        out.push('-');
+    }
+    if weight < 0 {
+        out.push('0');
+    } else {
+        for i in 0..=weight {
+            if i == 0 {
+                out.push_str(&digit(i).to_string());
+            } else {
+                out.push_str(&format!("{:04}", digit(i)));
+            }
+        }
+    }
+    let frac_groups = digits.len() as i32 - 1 - weight;
+    if frac_groups > 0 {
+        out.push('.');
+        for k in 1..=frac_groups {
+            out.push_str(&format!("{:04}", digit(weight + k)));
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod split_sql_tests {
     use super::split_sql_statements;
@@ -2773,7 +2893,10 @@ mod split_sql_tests {
 
     #[test]
     fn one_statement_stays_whole() {
-        assert_eq!(split_sql_statements("DROP TABLE a"), vec!["DROP TABLE a".to_string()]);
+        assert_eq!(
+            split_sql_statements("DROP TABLE a"),
+            vec!["DROP TABLE a".to_string()]
+        );
     }
 
     #[test]
@@ -3337,6 +3460,188 @@ mod tests {
             .unwrap();
         assert_eq!(result["ok"], true, "{result}");
         assert_eq!(result["data"]["affected_rows"], 1, "{result}");
+    }
+
+    /// clean-server-old #42: a write with `RETURNING` answers its rows on
+    /// SQLite (3.35+), as it does on PostgreSQL; `db.query:` reads them.
+    #[tokio::test]
+    async fn sqlite_write_returning_answers_the_rows() {
+        let (bridge, _guard) = setup_test_db().await;
+        let exec = |sql: &'static str, params: Value| {
+            let bridge = &bridge;
+            async move {
+                let r = bridge
+                    .execute(json!({"sql": sql, "params": params}), None)
+                    .await
+                    .unwrap();
+                assert_eq!(r["ok"], true, "{sql}: {r}");
+                r
+            }
+        };
+
+        let r = exec(
+            "INSERT INTO users (name, email, age) VALUES ($1, $2, $3) RETURNING id, name",
+            json!(["Ann", "ann@example.test", 30]),
+        )
+        .await;
+        assert_eq!(r["data"]["affected_rows"], 1, "{r}");
+        assert_eq!(r["data"]["count"], 1, "{r}");
+        assert_eq!(r["data"]["rows"][0]["id"], 1, "{r}");
+        assert_eq!(r["data"]["rows"][0]["name"], "Ann", "{r}");
+        // save() reads the new key from last_insert_id as before.
+        assert_eq!(r["data"]["last_insert_id"], 1, "{r}");
+        exec(
+            "INSERT INTO users (name, email, age) VALUES ($1, $2, $3)",
+            json!(["Bob", "bob@example.test", 40]),
+        )
+        .await;
+
+        // The changed-row check `cln migrate` and Studio write.
+        let r = exec(
+            "UPDATE users SET age = age + 1 WHERE name = $1 AND age = $2 RETURNING 1",
+            json!(["Ann", 30]),
+        )
+        .await;
+        assert_eq!(r["data"]["count"], 1, "{r}");
+        assert_eq!(r["data"]["affected_rows"], 1, "{r}");
+        assert_eq!(r["data"]["rows"][0]["1"], 1, "{r}");
+        let r = exec(
+            "UPDATE users SET age = age + 1 WHERE name = $1 AND age = $2 RETURNING 1",
+            json!(["Ann", 30]),
+        )
+        .await;
+        assert_eq!(r["data"]["count"], 0, "{r}");
+        assert_eq!(r["data"]["rows"], json!([]), "{r}");
+
+        let r = exec("DELETE FROM users RETURNING name", json!([])).await;
+        assert_eq!(r["data"]["count"], 2, "{r}");
+        assert_eq!(r["data"]["affected_rows"], 2, "{r}");
+        let mut names: Vec<String> = r["data"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["name"].as_str().unwrap().to_string())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["Ann", "Bob"]);
+
+        // Without RETURNING there are no rows, only the count.
+        let r = exec("DELETE FROM users", json!([])).await;
+        assert!(r["data"].get("rows").is_none(), "{r}");
+    }
+
+    /// The same RETURNING rows inside an open transaction.
+    #[tokio::test]
+    async fn sqlite_write_returning_in_a_transaction() {
+        let (bridge, _guard) = setup_test_db().await;
+        let mut tx = bridge.begin_transaction().await.unwrap();
+        let r = bridge
+            .execute(
+                json!({
+                    "sql": "INSERT INTO users (name, email) VALUES ($1, $2) RETURNING email",
+                    "params": ["Cy", "cy@example.test"]
+                }),
+                Some(&mut tx),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["data"]["rows"][0]["email"], "cy@example.test", "{r}");
+        tx.rollback().await.unwrap();
+    }
+
+    /// clean-server-old #41: NUMERIC / DECIMAL columns read as numbers
+    /// (SQLite keeps them as INTEGER or REAL).
+    #[tokio::test]
+    async fn sqlite_numeric_columns_read_as_numbers() {
+        let (bridge, _guard) = setup_test_db().await;
+        for sql in [
+            "DROP TABLE IF EXISTS ingredients",
+            "CREATE TABLE ingredients (name TEXT, quantity NUMERIC NOT NULL DEFAULT 0, price DECIMAL(10,2))",
+            "INSERT INTO ingredients VALUES ('Flour', 3, 2.50)",
+        ] {
+            let r = bridge
+                .execute(json!({"sql": sql, "params": []}), None)
+                .await
+                .unwrap();
+            assert_eq!(r["ok"], true, "{sql}: {r}");
+        }
+        let r = bridge
+            .query(
+                json!({"sql": "SELECT name, quantity, price FROM ingredients", "params": []}),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r["data"]["rows"][0]["quantity"], json!(3), "{r}");
+        assert_eq!(r["data"]["rows"][0]["price"], json!(2.5), "{r}");
+    }
+
+    #[test]
+    fn decimal_text_reads_as_a_number() {
+        assert_eq!(decimal_text_to_json("3"), json!(3));
+        assert_eq!(decimal_text_to_json("3.00"), json!(3));
+        assert_eq!(decimal_text_to_json("-12.000"), json!(-12));
+        assert_eq!(decimal_text_to_json("2.50"), json!(2.5));
+        assert_eq!(decimal_text_to_json("-0.125"), json!(-0.125));
+        assert_eq!(decimal_text_to_json("0"), json!(0));
+        assert_eq!(
+            decimal_text_to_json("123456789012345678901234567890"),
+            json!(123456789012345678901234567890.0_f64)
+        );
+        assert_eq!(decimal_text_to_json("NaN"), Value::Null);
+        assert_eq!(decimal_text_to_json("Infinity"), Value::Null);
+    }
+
+    /// PostgreSQL's binary NUMERIC: ndigits, weight, sign, dscale, then
+    /// base-10000 digits.
+    #[test]
+    fn pg_numeric_binary_decodes_to_text() {
+        fn enc(ndigits: i16, weight: i16, sign: u16, dscale: u16, digits: &[u16]) -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(&ndigits.to_be_bytes());
+            b.extend_from_slice(&weight.to_be_bytes());
+            b.extend_from_slice(&sign.to_be_bytes());
+            b.extend_from_slice(&dscale.to_be_bytes());
+            for d in digits {
+                b.extend_from_slice(&d.to_be_bytes());
+            }
+            b
+        }
+        // 3
+        assert_eq!(
+            pg_numeric_text(&enc(1, 0, 0, 0, &[3])).as_deref(),
+            Some("3")
+        );
+        // 0 (no digits)
+        assert_eq!(pg_numeric_text(&enc(0, 0, 0, 0, &[])).as_deref(), Some("0"));
+        // 2.50: weight 0, digits [2, 5000], dscale 2
+        assert_eq!(
+            pg_numeric_text(&enc(2, 0, 0, 2, &[2, 5000])).as_deref(),
+            Some("2.5000")
+        );
+        // 12345.678: [1, 2345, 6780]
+        assert_eq!(
+            pg_numeric_text(&enc(3, 1, 0, 3, &[1, 2345, 6780])).as_deref(),
+            Some("12345.6780")
+        );
+        // -0.0001: weight -1, [1]
+        assert_eq!(
+            pg_numeric_text(&enc(1, -1, 0x4000, 4, &[1])).as_deref(),
+            Some("-0.0001")
+        );
+        // 0.000001: weight -2, [100]
+        assert_eq!(
+            pg_numeric_text(&enc(1, -2, 0, 8, &[100])).as_deref(),
+            Some("0.00000100")
+        );
+        // 20000 = [2] with weight 1 (trailing zero groups dropped)
+        assert_eq!(
+            pg_numeric_text(&enc(1, 1, 0, 0, &[2])).as_deref(),
+            Some("20000")
+        );
+        // NaN
+        assert_eq!(pg_numeric_text(&enc(0, 0, 0xC000, 0, &[])), None);
     }
 
     async fn setup_test_db() -> (DbBridge, tokio::sync::MutexGuard<'static, ()>) {
@@ -4345,8 +4650,14 @@ mod frame_data_bridge_tests {
     async fn first_statement_after_registration_applies_migrations() {
         let mut bridge = setup_test_db_new().await;
         for (name, up) in [
-            ("001_create_notes", "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)"),
-            ("002_index_notes", "CREATE INDEX idx_notes_body ON notes (body)"),
+            (
+                "001_create_notes",
+                "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+            ),
+            (
+                "002_index_notes",
+                "CREATE INDEX idx_notes_body ON notes (body)",
+            ),
         ] {
             bridge
                 .call(
@@ -5411,6 +5722,62 @@ mod postgres_returning_tests {
             .await
             .unwrap();
     }
+
+    /// clean-server-old #41: NUMERIC / DECIMAL read as numbers (a whole
+    /// value as an integer, like SQLite), not null.
+    #[tokio::test]
+    async fn postgres_returning_numeric_columns_read_as_numbers() {
+        let Ok(url) = std::env::var("CLEAN_TEST_PG_URL") else {
+            return;
+        };
+        let mut db = DbBridge::new();
+        db.configure(DbConfig {
+            database_url: url,
+            max_connections: 2,
+            min_connections: 1,
+            connection_timeout: 10000,
+            query_timeout: 30000,
+        })
+        .await
+        .expect("CLEAN_TEST_PG_URL must name a reachable PostgreSQL database");
+        let run = |sql: &str| json!({"sql": sql, "params": []});
+        for sql in [
+            "DROP TABLE IF EXISTS pg_numeric",
+            "CREATE TABLE pg_numeric (name TEXT, quantity NUMERIC NOT NULL DEFAULT 0, price DECIMAL(10,2), tiny NUMERIC, big NUMERIC, neg NUMERIC(8,3), nothing NUMERIC)",
+            "INSERT INTO pg_numeric VALUES ('Flour', 3, 2.50, 0.000001, 123456789012345678901234567890, -12.000, NULL)",
+        ] {
+            let r = db.call("execute", run(sql)).await.unwrap();
+            assert_eq!(r["ok"], true, "{sql}: {r:?}");
+        }
+        let r = db
+            .call("query", run("SELECT * FROM pg_numeric"))
+            .await
+            .unwrap();
+        assert_eq!(r["ok"], true, "{r:?}");
+        let row = &r["data"]["rows"][0];
+        assert_eq!(row["quantity"], json!(3), "{row}");
+        assert_eq!(row["price"], json!(2.5), "{row}");
+        assert_eq!(row["tiny"], json!(0.000001), "{row}");
+        assert_eq!(
+            row["big"],
+            json!(123456789012345678901234567890.0_f64),
+            "{row}"
+        );
+        assert_eq!(row["neg"], json!(-12), "{row}");
+        assert_eq!(row["nothing"], Value::Null, "{row}");
+        // Through RETURNING too.
+        let r = db
+            .call(
+                "execute",
+                run("UPDATE pg_numeric SET quantity = quantity + 0.5 RETURNING quantity"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r["data"]["rows"][0]["quantity"], json!(3.5), "{r:?}");
+        db.call("execute", run("DROP TABLE pg_numeric"))
+            .await
+            .unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -5989,5 +6356,80 @@ mod mysql_dialect_tests {
         )
         .await;
         drop_tables(&mut db, &["fd_migrated"]).await;
+    }
+
+    /// clean-server-old #41: DECIMAL / NUMERIC read as numbers, not null.
+    #[tokio::test]
+    async fn decimal_columns_read_as_numbers() {
+        let Some(mut db) = mysql_bridge().await else {
+            return;
+        };
+        drop_tables(&mut db, &["fd_decimals"]).await;
+        exec(
+            &mut db,
+            "CREATE TABLE fd_decimals (id SERIAL PRIMARY KEY, quantity NUMERIC NOT NULL DEFAULT 0, price DECIMAL(10,2), neg DECIMAL(8,3), nothing DECIMAL(5,1))",
+            json!([]),
+        )
+        .await;
+        let r = exec(
+            &mut db,
+            "INSERT INTO fd_decimals (quantity, price, neg) VALUES ($1, $2, $3) RETURNING *",
+            json!([3, 2.5, -12]),
+        )
+        .await;
+        assert_eq!(r["data"]["rows"][0]["price"], json!(2.5), "{r}");
+        let rows = query(
+            &mut db,
+            "SELECT quantity, price, neg, nothing FROM fd_decimals",
+            json!([]),
+        )
+        .await;
+        assert_eq!(rows[0]["quantity"], json!(3), "{:?}", rows);
+        assert_eq!(rows[0]["price"], json!(2.5), "{:?}", rows);
+        assert_eq!(rows[0]["neg"], json!(-12), "{:?}", rows);
+        assert_eq!(rows[0]["nothing"], Value::Null, "{:?}", rows);
+        drop_tables(&mut db, &["fd_decimals"]).await;
+    }
+
+    /// clean-server-old #42 on MySQL: `INSERT ... RETURNING` answers the
+    /// rows; UPDATE / DELETE ... RETURNING has no MySQL form and fails with
+    /// a message (never an empty list).
+    #[tokio::test]
+    async fn update_and_delete_returning_fail_with_a_message() {
+        let Some(mut db) = mysql_bridge().await else {
+            return;
+        };
+        drop_tables(&mut db, &["fd_orders"]).await;
+        exec(
+            &mut db,
+            "CREATE TABLE fd_orders (id SERIAL PRIMARY KEY, status TEXT)",
+            json!([]),
+        )
+        .await;
+        let r = exec(
+            &mut db,
+            "INSERT INTO fd_orders (status) VALUES ($1) RETURNING id",
+            json!(["pending"]),
+        )
+        .await;
+        assert_eq!(r["data"]["count"], 1, "{r}");
+        for sql in [
+            "UPDATE fd_orders SET status = 'confirmed' WHERE id = $1 RETURNING 1",
+            "DELETE FROM fd_orders WHERE id = $1 RETURNING id",
+        ] {
+            let r = db
+                .call("execute", json!({"sql": sql, "params": [1]}))
+                .await
+                .unwrap();
+            assert_eq!(r["ok"], false, "{sql}: {r}");
+            assert!(
+                r["err"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("RETURNING is not supported on MySQL"),
+                "{sql}: {r}"
+            );
+        }
+        drop_tables(&mut db, &["fd_orders"]).await;
     }
 }
