@@ -121,11 +121,15 @@ fn every_failure_is_reported_through_last_error() {
     }
     let mut rig = Rig::new();
 
-    // No root configured: unavailable, distinct from invalidPath (STO-06).
+    // Fixed: decision 05 C2/C4 — a missing root variable now means `data/` in
+    // the working directory. "No root" is an app with no `data` folder (a
+    // malformed `clean:folders` section, or one that does not list `data`):
+    // unavailable, distinct from invalidPath (STO-06).
+    rig.store.data_mut().folders = std::sync::Arc::new(host_bridge::FolderTable::empty());
     assert_eq!(rig.do_write("a.txt", b"x"), 6);
     assert_eq!(
         rig.last_error(),
-        "unavailable: no storage root configured (set FRAME_STORAGE_ROOT)"
+        "unavailable: this app has no data folder (list one under folders:)"
     );
     assert_eq!(rig.do_exists("a.txt"), 0);
     assert!(rig.last_error().starts_with("unavailable: "));
@@ -135,6 +139,8 @@ fn every_failure_is_reported_through_last_error() {
     assert!(rig.last_error().starts_with("unavailable: "));
 
     unsafe { std::env::set_var("FRAME_STORAGE_ROOT", root.path()) };
+    rig.store.data_mut().folders =
+        std::sync::Arc::new(host_bridge::FolderTable::default_table());
 
     // Success clears the error.
     assert_eq!(rig.do_write("uploads/a.txt", b"hello"), 0);

@@ -5,6 +5,29 @@ All notable changes to Clean Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.152] — named folders for file access (decision 05)
+
+### Added
+
+- `clean:folders` custom section: the module's folder table, read at load
+  (default `data` when absent, empty table = fail closed when malformed).
+  Folders move with `CLEAN_FOLDER_<NAME>`; `data` also follows
+  `FRAME_STORAGE_ROOT` / `CLEAN_FS_WRITE_ROOT`.
+- `file_read_bytes`, `file_write_bytes` (same shape as `_fs_read_bytes` /
+  `_fs_write_bytes`) and `file_last_error`.
+
+### Changed
+
+- Every `file_*` call (read, write, append, exists, delete, size, list_dir,
+  mkdir, copy, rename, is_directory, read/write_binary, rmdir) resolves its
+  path as `<folder>/<rest>` inside a named folder: `..`, absolute paths,
+  unknown folder names and symlink escapes are refused; read-only folders
+  refuse writes. Security fix for the unsandboxed `file.*` paths.
+- `file_exists` returns `-1` when the path is refused or the check failed.
+- `_fs_*` are deprecated; their paths resolve inside the `data` folder. With
+  no root variable the `data` folder is `data/` under the working directory
+  (it was `unavailable`); `unavailable` now means the app has no `data` folder.
+
 ## [1.9.150] — JSON failure codes, file failures (convergence slice L3)
 
 ### Changed

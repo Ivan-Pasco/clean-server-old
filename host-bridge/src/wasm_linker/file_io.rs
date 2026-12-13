@@ -1,11 +1,16 @@
 //! File I/O Host Functions
 //!
-//! Provides file system operations for WASM modules:
-//! - file_read: Read file contents
-//! - file_write: Write to a file
-//! - file_exists: Check if file exists
-//! - file_delete: Delete a file
-//! - file_append: Append to a file
+//! Provides file system operations for WASM modules (decision 05, named
+//! folders). EVERY path a module passes is `<folder>/<rest>`: `<folder>` must
+//! be a folder in the module's folder table (`clean:folders` section, see
+//! [`crate::folders`]) and `<rest>` is resolved inside that folder only.
+//!
+//! - file_read / file_write / file_append / file_exists / file_delete
+//! - file_read_bytes / file_write_bytes (binary-safe, same shape as `_fs_*`)
+//! - file_last_error: why the last `file_*` call on this thread failed
+//! - file_size, file_list_dir, file_mkdir, file_copy, file_rename,
+//!   file_is_directory, file_read_binary, file_write_binary, file_rmdir
+//! - `_fs_*` (frame.storage, deprecated): paths resolve inside the `data` folder
 //!
 //! String parameters use raw (ptr, len) pairs via expand_strings convention.
 //! All functions are generic over `WasmStateCore` to work with any runtime.
@@ -13,6 +18,7 @@
 use super::helpers::{read_raw_string, write_bytes_to_caller, write_string_to_caller};
 use super::state::WasmStateCore;
 use crate::error::BridgeResult;
+use crate::folders::{Folder, FolderTable, DEFAULT_FOLDER_NAME};
 use base64::Engine as _;
 use std::fs;
 use std::io::Write;
@@ -20,10 +26,15 @@ use std::path::{Component, Path, PathBuf};
 use tracing::{debug, error, warn};
 use wasmtime::{Caller, Linker};
 
-/// `_fs_write_bytes` return codes (see foundation/spec/platform/HOST_BRIDGE.md).
+#[cfg(test)]
+use crate::folders::{LEGACY_STORAGE_ROOT_ENV, STORAGE_ROOT_ENV};
+
+/// `_fs_write_bytes` / `file_write_bytes` return codes (see
+/// foundation/spec/platform/HOST_BRIDGE.md).
 ///
-/// The registry declares `returns = "i32"`; values live in 0..=7. The frame.storage
-/// helper reads `_fs_last_error` right after the call to get the case and detail.
+/// The registry declares `returns = "i32"`; values live in 0..=7. The helper
+/// reads `_fs_last_error` / `file_last_error` right after the call to get the
+/// reason.
 const FS_WRITE_OK: i32 = 0;
 const FS_WRITE_ERR_PERMISSION: i32 = 1;
 const FS_WRITE_ERR_DISK_FULL: i32 = 2;
@@ -33,8 +44,11 @@ const FS_WRITE_ERR_IO: i32 = 5;
 const FS_WRITE_ERR_UNAVAILABLE: i32 = 6;
 const FS_WRITE_ERR_TOO_LARGE: i32 = 7;
 
-/// Failure cases of the `_fs_*` storage bridges (decisions STO-02/06/07/09).
-/// The `Display` text is the exact case word the plugin raises.
+/// Failure cases of the file bridges.
+///
+/// The `_fs_*` surface reports them with [`FsCase::word`] (decisions
+/// STO-02/06/07/09); the `file_*` surface with [`FsError::file_text`]
+/// (decision 05, C4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FsCase {
     InvalidPath,
@@ -45,24 +59,33 @@ enum FsCase {
     NoSpace,
     Unavailable,
     Io,
+    /// The path does not start with a folder of the module's table, climbs
+    /// out with `..`, is absolute, or resolves (symlinks followed) outside
+    /// its folder.
+    OutsideFolders,
+    /// A write to a read-only folder; the detail is the folder name.
+    ReadOnly,
+    /// A text read of a file that is not UTF-8.
+    NotText,
 }
 
 impl FsCase {
+    /// The case word of `_fs_last_error`.
     fn word(self) -> &'static str {
         match self {
-            FsCase::InvalidPath => "invalidPath",
+            FsCase::InvalidPath | FsCase::OutsideFolders => "invalidPath",
             FsCase::NotFound => "notFound",
             FsCase::TooLarge => "tooLarge",
             FsCase::NotADirectory => "notADirectory",
-            FsCase::PermissionDenied => "permissionDenied",
+            FsCase::PermissionDenied | FsCase::ReadOnly => "permissionDenied",
             FsCase::NoSpace => "noSpace",
             FsCase::Unavailable => "unavailable",
-            FsCase::Io => "io",
+            FsCase::Io | FsCase::NotText => "io",
         }
     }
 }
 
-/// A storage failure: a case plus short human text.
+/// A file failure: a case plus short human text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FsError {
     case: FsCase,
@@ -82,16 +105,32 @@ impl FsError {
         format!("{}: {}", self.case.word(), self.detail)
     }
 
-    /// The `_fs_write_bytes` i32 return code for this failure.
+    /// The short reason `file_last_error` returns (decision 05, C4).
+    fn file_text(&self) -> String {
+        match self.case {
+            FsCase::OutsideFolders => "not inside a named folder".to_string(),
+            FsCase::ReadOnly => format!("folder {} is read-only", self.detail),
+            FsCase::NotFound => "no file".to_string(),
+            FsCase::PermissionDenied => "permission denied".to_string(),
+            FsCase::NoSpace => "disk full".to_string(),
+            FsCase::NotADirectory => "not a folder".to_string(),
+            FsCase::InvalidPath => "invalid path".to_string(),
+            FsCase::NotText => "not text".to_string(),
+            FsCase::TooLarge => "too large".to_string(),
+            FsCase::Unavailable | FsCase::Io => format!("io: {}", self.detail),
+        }
+    }
+
+    /// The `file_write_bytes` / `_fs_write_bytes` i32 return code.
     fn write_code(&self) -> i32 {
         match self.case {
-            FsCase::PermissionDenied => FS_WRITE_ERR_PERMISSION,
+            FsCase::PermissionDenied | FsCase::ReadOnly => FS_WRITE_ERR_PERMISSION,
             FsCase::NoSpace => FS_WRITE_ERR_DISK_FULL,
-            FsCase::InvalidPath => FS_WRITE_ERR_INVALID_PATH,
+            FsCase::InvalidPath | FsCase::OutsideFolders => FS_WRITE_ERR_INVALID_PATH,
             FsCase::NotADirectory => FS_WRITE_ERR_PARENT_NOT_DIR,
             FsCase::Unavailable => FS_WRITE_ERR_UNAVAILABLE,
             FsCase::TooLarge => FS_WRITE_ERR_TOO_LARGE,
-            FsCase::Io | FsCase::NotFound => FS_WRITE_ERR_IO,
+            FsCase::Io | FsCase::NotFound | FsCase::NotText => FS_WRITE_ERR_IO,
         }
     }
 }
@@ -101,9 +140,11 @@ thread_local! {
     /// The plugin helper reads it synchronously right after the call, on the same
     /// thread, so a thread-local is race free.
     static FS_LAST_ERROR: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// Failure of the most recent `file_*` call on this thread ("" = it succeeded).
+    static FILE_LAST_ERROR: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
-/// Reset the last-error slot; every `_fs_*` call starts with this.
+/// Reset the `_fs_*` last-error slot; every `_fs_*` call starts with this.
 fn fs_error_reset() {
     FS_LAST_ERROR.with(|e| e.borrow_mut().clear());
 }
@@ -113,9 +154,24 @@ fn fs_error_set(err: &FsError) {
     FS_LAST_ERROR.with(|e| *e.borrow_mut() = err.text());
 }
 
-/// Current last-error text ("" when the last call succeeded).
+/// Current `_fs_*` last-error text ("" when the last call succeeded).
 fn fs_error_get() -> String {
     FS_LAST_ERROR.with(|e| e.borrow().clone())
+}
+
+/// Reset the `file_last_error` slot; every `file_*` call starts with this.
+fn file_error_reset() {
+    FILE_LAST_ERROR.with(|e| e.borrow_mut().clear());
+}
+
+/// Record the failure of the current `file_*` call.
+fn file_error_set(err: &FsError) {
+    FILE_LAST_ERROR.with(|e| *e.borrow_mut() = err.file_text());
+}
+
+/// Current `file_last_error` text ("" when the last call succeeded).
+fn file_error_get() -> String {
+    FILE_LAST_ERROR.with(|e| e.borrow().clone())
 }
 
 /// Env var holding the per-call write-size cap in megabytes (STORAGE-H003).
@@ -135,10 +191,10 @@ pub fn storage_max_write_bytes() -> usize {
         .unwrap_or(DEFAULT_STORAGE_MAX_WRITE_BYTES)
 }
 
-/// Hard-blocked path prefixes — refused regardless of the storage root.
+/// Hard-blocked path prefixes — refused regardless of the folder location.
 const FS_WRITE_BLOCKED_PREFIXES: &[&str] = &["/proc", "/sys", "/dev"];
 
-/// Classify a `std::io::Error` for `path` into a storage failure.
+/// Classify a `std::io::Error` for `path` into a file failure.
 fn classify_io_error(e: &std::io::Error, path: &str) -> FsError {
     use std::io::ErrorKind;
     match e.kind() {
@@ -199,9 +255,9 @@ fn path_is_absolute_like(path: &str) -> bool {
             .is_some_and(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
 }
 
-/// Syntax checks run BEFORE canonicalization so a symlink can't sneak a `..`
-/// past us. Empty, absolute, `..` segment and NUL byte are `invalidPath`
-/// (logged SRV009).
+/// Syntax checks of the `_fs_*` surface, run BEFORE canonicalization so a
+/// symlink can't sneak a `..` past us. Empty, absolute, `..` segment and NUL
+/// byte are `invalidPath` (logged SRV009).
 fn check_path_syntax(path: &str) -> Result<(), FsError> {
     let reason = if path.is_empty() {
         Some("empty path".to_string())
@@ -234,21 +290,6 @@ fn under_blocked_system_prefix(path: &Path) -> bool {
     FS_WRITE_BLOCKED_PREFIXES
         .iter()
         .any(|p| s == *p || s.starts_with(&format!("{}/", p)))
-}
-
-/// Environment variable naming the storage root (frame-storage STORAGE-H001).
-const STORAGE_ROOT_ENV: &str = "FRAME_STORAGE_ROOT";
-/// Earlier name of the storage root variable, still honored when
-/// `FRAME_STORAGE_ROOT` is not set.
-const LEGACY_STORAGE_ROOT_ENV: &str = "CLEAN_FS_WRITE_ROOT";
-
-/// Resolve the storage root: `FRAME_STORAGE_ROOT`, else `CLEAN_FS_WRITE_ROOT`.
-/// Returns `None` when neither is set (or both are empty).
-fn fs_write_root() -> Option<PathBuf> {
-    [STORAGE_ROOT_ENV, LEGACY_STORAGE_ROOT_ENV]
-        .iter()
-        .find_map(|name| std::env::var_os(name).filter(|v| !v.is_empty()))
-        .map(PathBuf::from)
 }
 
 /// Canonical form of `p` that also works when `p` (and some of its ancestors)
@@ -284,42 +325,175 @@ fn canonicalize_lenient(p: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Validate `path` (relative to the storage root) and return the canonical
-/// target. Failures: `invalidPath` (syntax SRV009, escape SRV010) and
-/// `unavailable` (no root configured, or the root cannot be used).
-fn resolve_allowlisted_path(path: &str) -> Result<PathBuf, FsError> {
-    check_path_syntax(path)?;
+/// What a file call does to its target. Writing creates the folder on the
+/// first use and is refused in a read-only folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Read,
+    Write,
+}
 
-    let root = fs_write_root().ok_or_else(|| {
+/// Whether the part after the folder name may be empty (a call on the folder
+/// itself: list, mkdir, is-directory, exists).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rest {
+    Required,
+    Optional,
+}
+
+/// Resolve `rest` (already checked: relative, normal components only) inside
+/// `folder`, per decision 05 C2/C3.
+///
+/// - a write to a read-only folder is `ReadOnly`;
+/// - the folder is created on the first write; a missing folder on a read is
+///   `NotFound` (`no file`);
+/// - the canonical target (symlinks followed) must stay inside the canonical
+///   folder, else `OutsideFolders`. A dangling symlink on the way counts as
+///   an escape (writing through it would create a file at its target).
+fn resolve_in_folder(folder: &Folder, rest: &Path, access: Access) -> Result<PathBuf, FsError> {
+    if access == Access::Write && folder.read_only {
+        return Err(FsError::new(FsCase::ReadOnly, folder.name.clone()));
+    }
+
+    let root = FolderTable::location(folder);
+    if access == Access::Write {
+        if let Err(e) = fs::create_dir_all(&root) {
+            return Err(classify_io_error(&e, &folder.name));
+        }
+    }
+    let canonical_root = match root.canonicalize() {
+        Ok(c) => c,
+        Err(e) if io_error_is_absent(&e) => {
+            return Err(FsError::new(
+                FsCase::NotFound,
+                format!("folder {} does not exist", folder.name),
+            ))
+        }
+        Err(e) => return Err(classify_io_error(&e, &folder.name)),
+    };
+
+    let outside = |what: &str| {
+        warn!(
+            "SRV010: file path {} resolves outside the folder {}",
+            what, folder.name
+        );
         FsError::new(
-            FsCase::Unavailable,
-            "no storage root configured (set FRAME_STORAGE_ROOT)",
+            FsCase::OutsideFolders,
+            format!("path {} resolves outside the folder {}", what, folder.name),
         )
-    })?;
-    let canonical_root = root.canonicalize().map_err(|e| {
-        FsError::new(
-            FsCase::Unavailable,
-            format!("storage root {} cannot be used: {}", root.display(), e),
-        )
-    })?;
+    };
 
-    // Paths resolve against the storage root (STORAGE-H001), never against the
-    // process working directory. Absolute paths never get here (STO-04).
-    let requested = canonical_root.join(path);
-    let canonical_target = canonicalize_lenient(&requested)
-        .ok_or_else(|| FsError::new(FsCase::Io, format!("cannot resolve {}", path)))?;
+    // A dangling symlink on the way cannot be canonicalized, so the lenient
+    // walk below would keep it as a plain name and the write would land at
+    // the link's target. Refuse it.
+    let mut walked = canonical_root.clone();
+    for comp in rest.components() {
+        walked.push(comp);
+        if let Ok(md) = fs::symlink_metadata(&walked) {
+            if md.file_type().is_symlink() && walked.canonicalize().is_err() {
+                return Err(outside(&rest.display().to_string()));
+            }
+        }
+    }
 
+    let requested = canonical_root.join(rest);
+    let canonical_target = canonicalize_lenient(&requested).ok_or_else(|| {
+        FsError::new(FsCase::Io, format!("cannot resolve {}", rest.display()))
+    })?;
     if !canonical_target.starts_with(&canonical_root)
         || under_blocked_system_prefix(&canonical_target)
     {
-        warn!("SRV010: storage path {} resolves outside the storage root", path);
+        return Err(outside(&rest.display().to_string()));
+    }
+    Ok(canonical_target)
+}
+
+/// Split a `file_*` path into its folder and the part inside it (decision 05
+/// C3). `..` anywhere, an absolute path, or a first part that is not a folder
+/// of the table are `OutsideFolders`; an empty path, a NUL byte, or (when
+/// required) an empty rest are `InvalidPath`.
+fn parse_file_path<'t>(
+    table: &'t FolderTable,
+    path: &str,
+    rule: Rest,
+) -> Result<(&'t Folder, PathBuf), FsError> {
+    if path.contains('\0') {
+        return Err(FsError::new(FsCase::InvalidPath, "path contains a NUL byte"));
+    }
+    if path.is_empty() {
+        return Err(FsError::new(FsCase::InvalidPath, "empty path"));
+    }
+    let outside = || FsError::new(FsCase::OutsideFolders, "not inside a named folder");
+    if path_is_absolute_like(path) {
+        return Err(outside());
+    }
+    let mut parts = path.split(['/', '\\']);
+    let name = parts.next().unwrap_or("");
+    let mut rest = PathBuf::new();
+    let mut climbs = false;
+    for seg in parts {
+        match seg {
+            "" | "." => {}
+            ".." => climbs = true,
+            other => rest.push(other),
+        }
+    }
+    if name == ".." {
+        climbs = true;
+    }
+    if climbs {
+        return Err(outside());
+    }
+    let folder = table.get(name).ok_or_else(outside)?;
+    if rule == Rest::Required && rest.as_os_str().is_empty() {
         return Err(FsError::new(
             FsCase::InvalidPath,
-            format!("path {} resolves outside the storage root", path),
+            format!("{} names a folder, not a file", name),
         ));
     }
+    Ok((folder, rest))
+}
 
-    Ok(canonical_target)
+/// Resolve a `file_*` path: `<folder>/<rest>` inside the module's folders.
+fn resolve_file_path(
+    table: &FolderTable,
+    path: &str,
+    access: Access,
+    rule: Rest,
+) -> Result<PathBuf, FsError> {
+    let (folder, rest) = parse_file_path(table, path, rule)?;
+    resolve_in_folder(folder, &rest, access)
+}
+
+/// Resolve a `_fs_*` (frame.storage, deprecated) path: relative to the `data`
+/// folder, with the storage syntax rules (`invalidPath` for empty, absolute,
+/// `..`, NUL and for an escape).
+fn resolve_storage_path(
+    table: &FolderTable,
+    path: &str,
+    access: Access,
+) -> Result<PathBuf, FsError> {
+    check_path_syntax(path)?;
+    let folder = table.get(DEFAULT_FOLDER_NAME).ok_or_else(|| {
+        FsError::new(
+            FsCase::Unavailable,
+            "this app has no data folder (list one under folders:)",
+        )
+    })?;
+    resolve_in_folder(folder, Path::new(path), access).map_err(|e| match e.case {
+        FsCase::OutsideFolders => FsError::new(
+            FsCase::InvalidPath,
+            format!("path {} resolves outside the storage root", path),
+        ),
+        _ => e,
+    })
+}
+
+/// Test helper: the `_fs_*` resolver on the default folder table (the `data`
+/// folder as the environment configures it), read access.
+#[cfg(test)]
+fn resolve_allowlisted_path(path: &str) -> Result<PathBuf, FsError> {
+    resolve_storage_path(crate::folders::default_folder_table(), path, Access::Read)
 }
 
 /// Atomic write of `bytes` to `target`: write to `<target>.tmp` then rename.
@@ -416,88 +590,318 @@ fn delete_target(target: &Path, shown: &str) -> Result<bool, FsError> {
     }
 }
 
-/// Ensure the parent directory of `path` exists, creating it (and any missing
-/// ancestors) if necessary. Returns Ok on success or if `path` has no parent
-/// component (e.g. a bare filename). Returns Err if directory creation fails.
-fn ensure_parent_dir(path: &str) -> std::io::Result<()> {
-    if let Some(parent) = Path::new(path).parent() {
-        // Path::parent() returns Some("") for bare filenames like "foo.md";
-        // skip the call in that case so we don't attempt to create an empty path.
-        if !parent.as_os_str().is_empty() {
-            return fs::create_dir_all(parent);
+/// Create the parent folder of `target` (and its ancestors) when missing;
+/// refuse when a parent exists as a file.
+fn ensure_parent(target: &Path, shown: &str) -> Result<(), FsError> {
+    if let Some(parent) = target.parent() {
+        if parent.as_os_str().is_empty() {
+            return Ok(());
         }
+        if parent.exists() && !parent.is_dir() {
+            return Err(FsError::new(
+                FsCase::NotADirectory,
+                format!("a parent of {} is a file, not a folder", shown),
+            ));
+        }
+        fs::create_dir_all(parent).map_err(|e| classify_io_error(&e, shown))?;
     }
     Ok(())
 }
 
-/// Write `content` to `path`, creating intermediate parent directories as
-/// needed. Returns 1 on success, 0 on failure.
-fn write_file_with_parents(path: &str, content: &str) -> i32 {
-    if let Err(e) = ensure_parent_dir(path) {
+/// Refuse a text write over the per-call write cap.
+fn check_write_size(len: usize, shown: &str) -> Result<(), FsError> {
+    let cap = storage_max_write_bytes();
+    if len > cap {
         error!(
-            "file_write: Failed to create parent directories for '{}': {}",
-            path, e
+            "SRV011: refused {} bytes for '{}': over the {} byte write cap ({})",
+            len, shown, cap, STORAGE_MAX_WRITE_MB_ENV
         );
-        return 0;
+        return Err(FsError::new(
+            FsCase::TooLarge,
+            format!("{} bytes for {} is over the {} byte write limit", len, shown, cap),
+        ));
     }
-    match fs::write(path, content) {
-        Ok(_) => 1,
-        Err(e) => {
-            error!("file_write: Failed to write file '{}': {}", path, e);
-            0
-        }
-    }
+    Ok(())
 }
 
-/// Append `content` to `path`, creating intermediate parent directories and
-/// the file itself if needed. Returns 1 on success, 0 on failure.
-fn append_file_with_parents(path: &str, content: &str) -> i32 {
-    if let Err(e) = ensure_parent_dir(path) {
-        error!(
-            "file_append: Failed to create parent directories for '{}': {}",
-            path, e
-        );
-        return 0;
-    }
-    match fs::OpenOptions::new().append(true).create(true).open(path) {
-        Ok(mut file) => match file.write_all(content.as_bytes()) {
-            Ok(_) => 1,
-            Err(e) => {
-                error!("file_append: Failed to write to file '{}': {}", path, e);
-                0
-            }
+/// Write `content` to the resolved `target`, creating parent folders.
+fn write_text_target(target: &Path, shown: &str, content: &str) -> Result<(), FsError> {
+    check_write_size(content.len(), shown)?;
+    ensure_parent(target, shown)?;
+    fs::write(target, content).map_err(|e| classify_io_error(&e, shown))
+}
+
+/// Append `content` to the resolved `target`, creating parent folders and the
+/// file itself.
+fn append_text_target(target: &Path, shown: &str, content: &str) -> Result<(), FsError> {
+    check_write_size(content.len(), shown)?;
+    ensure_parent(target, shown)?;
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(target)
+        .map_err(|e| classify_io_error(&e, shown))?;
+    file.write_all(content.as_bytes())
+        .map_err(|e| classify_io_error(&e, shown))
+}
+
+/// The text of the resolved `target`; a non-UTF-8 file is `NotText`.
+fn read_text_target(target: &Path, shown: &str) -> Result<String, FsError> {
+    let bytes = read_target(target, shown)?;
+    String::from_utf8(bytes)
+        .map_err(|_| FsError::new(FsCase::NotText, format!("{} is not UTF-8 text", shown)))
+}
+
+/// Delete the resolved `target` for `file_delete`: `Ok(())` when it is gone
+/// afterwards (deleted, or no file was there); a folder at the path is a
+/// failure.
+fn delete_text_target(target: &Path, shown: &str) -> Result<(), FsError> {
+    match fs::metadata(target) {
+        Ok(md) if !md.is_file() => Err(FsError::new(
+            FsCase::Io,
+            format!("{} is a folder, not a file", shown),
+        )),
+        Ok(_) => match fs::remove_file(target) {
+            Ok(()) => Ok(()),
+            Err(e) if io_error_is_absent(&e) => Ok(()),
+            Err(e) => Err(classify_io_error(&e, shown)),
         },
-        Err(e) => {
-            error!("file_append: Failed to open file '{}': {}", path, e);
-            0
+        Err(e) if io_error_is_absent(&e) => {
+            debug!("file_delete: no file at '{}', nothing to do", shown);
+            Ok(())
+        }
+        Err(e) => Err(classify_io_error(&e, shown)),
+    }
+}
+
+/// Test helper: write `content` to `path`, creating parents. 1 / 0.
+#[cfg(test)]
+fn write_file_with_parents(path: &str, content: &str) -> i32 {
+    write_text_target(Path::new(path), path, content).is_ok() as i32
+}
+
+/// Test helper: append `content` to `path`, creating parents. 1 / 0.
+#[cfg(test)]
+fn append_file_with_parents(path: &str, content: &str) -> i32 {
+    append_text_target(Path::new(path), path, content).is_ok() as i32
+}
+
+/// Test helper: the text of `path`, or `None`.
+#[cfg(test)]
+fn read_text_file(path: &str) -> Option<String> {
+    read_text_target(Path::new(path), path).ok()
+}
+
+/// Test helper: delete `path`; 1 when it is gone afterwards, else 0.
+#[cfg(test)]
+fn delete_file(path: &str) -> i32 {
+    delete_text_target(Path::new(path), path).is_ok() as i32
+}
+
+/// Which import family a shared byte routine serves.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Api {
+    /// `file_*` (named folders, `file_last_error`)
+    File,
+    /// `_fs_*` (frame.storage, `data` folder, `_fs_last_error`)
+    Storage,
+}
+
+impl Api {
+    fn name_write(self) -> &'static str {
+        match self {
+            Api::File => "file_write_bytes",
+            Api::Storage => "_fs_write_bytes",
+        }
+    }
+    fn name_read(self) -> &'static str {
+        match self {
+            Api::File => "file_read_bytes",
+            Api::Storage => "_fs_read_bytes",
+        }
+    }
+    fn reset(self) {
+        match self {
+            Api::File => file_error_reset(),
+            Api::Storage => fs_error_reset(),
+        }
+    }
+    fn set(self, err: &FsError) {
+        match self {
+            Api::File => file_error_set(err),
+            Api::Storage => fs_error_set(err),
+        }
+    }
+    fn resolve(&self, table: &FolderTable, path: &str, access: Access) -> Result<PathBuf, FsError> {
+        match self {
+            Api::File => resolve_file_path(table, path, access, Rest::Required),
+            Api::Storage => resolve_storage_path(table, path, access),
         }
     }
 }
 
-/// The text of the file at `path`, or `None` (logged) when it is missing,
-/// unreadable or not UTF-8 — `file_read` then returns the null pointer.
-fn read_text_file(path: &str) -> Option<String> {
-    match fs::read_to_string(path) {
-        Ok(contents) => Some(contents),
-        Err(e) => {
-            error!("file_read: Failed to read file '{}': {}", path, e);
+/// Shared body of `file_write_bytes` and `_fs_write_bytes`:
+/// `(path_ptr, path_len, bytes_ptr) -> code`; 0 on success.
+fn write_bytes_call<S: WasmStateCore>(
+    caller: &mut Caller<'_, S>,
+    api: Api,
+    path_ptr: i32,
+    path_len: i32,
+    bytes_ptr: i32,
+) -> i32 {
+    let name = api.name_write();
+    api.reset();
+    let fail = |err: FsError| -> i32 {
+        api.set(&err);
+        err.write_code()
+    };
+    let path = match read_raw_string(caller, path_ptr, path_len) {
+        Some(s) => s,
+        None => {
+            error!("{}: failed to read path", name);
+            return fail(FsError::new(FsCase::InvalidPath, "path is not readable text"));
+        }
+    };
+
+    let target = match api.resolve(caller.data().folders(), &path, Access::Write) {
+        Ok(p) => p,
+        Err(err) => {
+            debug!("{}: rejected path '{}': {}", name, path, err.text());
+            return fail(err);
+        }
+    };
+
+    // Read the [4-byte LE length][bytes] buffer at bytes_ptr from
+    // linear memory. We must resolve `memory` here rather than call
+    // `read_length_prefixed_bytes` on a borrowed slice returned from
+    // `caller`, because that would tie up the caller borrow.
+    let memory = match caller.get_export("memory").and_then(|e| e.into_memory()) {
+        Some(m) => m,
+        None => {
+            error!("{}: no exported 'memory'", name);
+            return fail(FsError::new(FsCase::Io, "module exports no memory"));
+        }
+    };
+    let data = memory.data(&*caller);
+    let base = bytes_ptr as usize;
+    if base + 4 > data.len() {
+        error!("{}: bytes_ptr out of bounds", name);
+        return fail(FsError::new(FsCase::Io, "content buffer out of bounds"));
+    }
+    let len_bytes: [u8; 4] = match data[base..base + 4].try_into() {
+        Ok(b) => b,
+        Err(_) => return fail(FsError::new(FsCase::Io, "content buffer out of bounds")),
+    };
+    let payload_len = u32::from_le_bytes(len_bytes) as usize;
+    let cap = storage_max_write_bytes();
+    if payload_len > cap {
+        error!(
+            "SRV011: {}: refused {} bytes for '{}': over the {} byte write cap ({})",
+            name, payload_len, path, cap, STORAGE_MAX_WRITE_MB_ENV
+        );
+        return fail(FsError::new(
+            FsCase::TooLarge,
+            format!(
+                "{} bytes for {} is over the {} byte write limit",
+                payload_len, path, cap
+            ),
+        ));
+    }
+    let start = base + 4;
+    let end = start + payload_len;
+    if end > data.len() {
+        error!(
+            "{}: payload out of bounds: {}..{} (memory size: {})",
+            name,
+            start,
+            end,
+            data.len()
+        );
+        return fail(FsError::new(FsCase::Io, "content buffer out of bounds"));
+    }
+    let payload = data[start..end].to_vec();
+
+    debug!(
+        "{}: path='{}' target='{}' bytes={}",
+        name,
+        path,
+        target.display(),
+        payload.len()
+    );
+
+    match atomic_write_bytes_named(&target, &path, &payload) {
+        Ok(()) => FS_WRITE_OK,
+        Err(err) => fail(err),
+    }
+}
+
+/// Shared body of `file_read_bytes` and `_fs_read_bytes`:
+/// `(path_ptr, path_len) -> pointer to [4-byte LE length][bytes]`; empty
+/// buffer on failure.
+fn read_bytes_call<S: WasmStateCore>(
+    caller: &mut Caller<'_, S>,
+    api: Api,
+    path_ptr: i32,
+    path_len: i32,
+) -> i32 {
+    let name = api.name_read();
+    api.reset();
+    let path = match read_raw_string(caller, path_ptr, path_len) {
+        Some(s) => s,
+        None => {
+            error!("{}: failed to read path", name);
+            api.set(&FsError::new(FsCase::InvalidPath, "path is not readable text"));
+            return write_bytes_to_caller(caller, &[]);
+        }
+    };
+
+    let result = api
+        .resolve(caller.data().folders(), &path, Access::Read)
+        .and_then(|t| read_target(&t, &path));
+    match result {
+        Ok(bytes) => {
+            debug!("{}: path='{}' bytes={}", name, path, bytes.len());
+            write_bytes_to_caller(caller, &bytes)
+        }
+        Err(err) => {
+            debug!("{}: '{}' failed: {}", name, path, err.text());
+            api.set(&err);
+            write_bytes_to_caller(caller, &[])
+        }
+    }
+}
+
+/// Read a path argument for a `file_*` call, recording the failure.
+fn file_path_arg<S: WasmStateCore>(
+    caller: &mut Caller<'_, S>,
+    name: &str,
+    ptr: i32,
+    len: i32,
+) -> Option<String> {
+    match read_raw_string(caller, ptr, len) {
+        Some(s) => Some(s),
+        None => {
+            error!("{}: failed to read path", name);
+            file_error_set(&FsError::new(FsCase::InvalidPath, "path is not readable text"));
             None
         }
     }
 }
 
-/// Delete the file at `path`: 1 when it is gone afterwards (deleted, or no
-/// file was there), 0 (logged) on any other failure.
-fn delete_file(path: &str) -> i32 {
-    match fs::remove_file(path) {
-        Ok(_) => 1,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            debug!("file_delete: no file at '{}', nothing to do", path);
-            1
-        }
-        Err(e) => {
-            error!("file_delete: Failed to delete file '{}': {}", path, e);
-            0
+/// Resolve `path` for a `file_*` call, recording a refusal.
+fn file_resolve<S: WasmStateCore>(
+    caller: &Caller<'_, S>,
+    name: &str,
+    path: &str,
+    access: Access,
+    rule: Rest,
+) -> Option<PathBuf> {
+    match resolve_file_path(caller.data().folders(), path, access, rule) {
+        Ok(t) => Some(t),
+        Err(err) => {
+            debug!("{}: rejected path '{}': {}", name, path, err.text());
+            file_error_set(&err);
+            None
         }
     }
 }
@@ -512,24 +916,28 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
     // Signature: (path_ptr: i32, path_len: i32, _mode: i32) -> i32
     // Returns: pointer to the contents as a length-prefixed string, or the
     // null pointer 0 when the file cannot be read (decision ERR-13): the
-    // compiled code raises the failure. An existing empty file reads as "".
+    // compiled code raises the failure, with the reason from `file_last_error`.
+    // An existing empty file reads as "".
     linker.func_wrap(
         "env",
         "file_read",
         |mut caller: Caller<'_, S>, path_ptr: i32, path_len: i32, _mode: i32| -> i32 {
-            let path = match read_raw_string(&mut caller, path_ptr, path_len) {
-                Some(s) => s,
-                None => {
-                    error!("file_read: Failed to read path");
-                    return 0;
-                }
+            file_error_reset();
+            let Some(path) = file_path_arg(&mut caller, "file_read", path_ptr, path_len) else {
+                return 0;
             };
-
             debug!("file_read: path={}", path);
-
-            match read_text_file(&path) {
-                Some(contents) => write_string_to_caller(&mut caller, &contents),
-                None => 0,
+            let Some(target) = file_resolve(&caller, "file_read", &path, Access::Read, Rest::Required)
+            else {
+                return 0;
+            };
+            match read_text_target(&target, &path) {
+                Ok(contents) => write_string_to_caller(&mut caller, &contents),
+                Err(err) => {
+                    error!("file_read: '{}': {}", path, err.text());
+                    file_error_set(&err);
+                    0
+                }
             }
         },
     )?;
@@ -540,7 +948,7 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
 
     // file_write - Write to a file (overwrites if exists)
     // Signature: (path_ptr: i32, path_len: i32, content_ptr: i32, content_len: i32) -> i32 (boolean)
-    // Returns: 1 on success, 0 on failure
+    // Returns: 1 on success, 0 on failure (reason in `file_last_error`)
     linker.func_wrap(
         "env",
         "file_write",
@@ -550,25 +958,29 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
          content_ptr: i32,
          content_len: i32|
          -> i32 {
-            let path = match read_raw_string(&mut caller, path_ptr, path_len) {
-                Some(s) => s,
-                None => {
-                    error!("file_write: Failed to read path");
-                    return 0;
-                }
+            file_error_reset();
+            let Some(path) = file_path_arg(&mut caller, "file_write", path_ptr, path_len) else {
+                return 0;
             };
-
-            let content = match read_raw_string(&mut caller, content_ptr, content_len) {
-                Some(s) => s,
-                None => {
-                    error!("file_write: Failed to read content");
-                    return 0;
-                }
+            let Some(content) = read_raw_string(&mut caller, content_ptr, content_len) else {
+                error!("file_write: Failed to read content");
+                file_error_set(&FsError::new(FsCase::Io, "content is not readable text"));
+                return 0;
             };
-
             debug!("file_write: path={}, content_len={}", path, content.len());
-
-            write_file_with_parents(&path, &content)
+            let Some(target) =
+                file_resolve(&caller, "file_write", &path, Access::Write, Rest::Required)
+            else {
+                return 0;
+            };
+            match write_text_target(&target, &path, &content) {
+                Ok(()) => 1,
+                Err(err) => {
+                    error!("file_write: '{}': {}", path, err.text());
+                    file_error_set(&err);
+                    0
+                }
+            }
         },
     )?;
 
@@ -576,27 +988,34 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
     // FILE EXISTS
     // =========================================
 
-    // file_exists - Check if file exists
+    // file_exists - Check if a regular file exists
     // Signature: (path_ptr: i32, path_len: i32) -> i32
-    // Returns: 1 if exists, 0 if not
+    // Returns: 1 if the file exists, 0 if not, -1 when the path is refused or
+    // the check failed (reason in `file_last_error`)
     linker.func_wrap(
         "env",
         "file_exists",
         |mut caller: Caller<'_, S>, path_ptr: i32, path_len: i32| -> i32 {
-            let path = match read_raw_string(&mut caller, path_ptr, path_len) {
-                Some(s) => s,
-                None => {
-                    error!("file_exists: Failed to read path");
-                    return 0;
-                }
+            file_error_reset();
+            let Some(path) = file_path_arg(&mut caller, "file_exists", path_ptr, path_len) else {
+                return -1;
             };
-
             debug!("file_exists: path={}", path);
-
-            if std::path::Path::new(&path).exists() {
-                1
-            } else {
-                0
+            match resolve_file_path(caller.data().folders(), &path, Access::Read, Rest::Optional) {
+                // A folder that does not exist yet holds no files.
+                Err(err) if err.case == FsCase::NotFound => 0,
+                Err(err) => {
+                    file_error_set(&err);
+                    -1
+                }
+                Ok(target) => match exists_target(&target, &path) {
+                    Ok(true) => 1,
+                    Ok(false) => 0,
+                    Err(err) => {
+                        file_error_set(&err);
+                        -1
+                    }
+                },
             }
         },
     )?;
@@ -609,21 +1028,38 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
     // Signature: (path_ptr: i32, path_len: i32) -> i32 (boolean)
     // Returns: 1 on success or when no file exists at the path (it does
     // nothing then, decisions STD-24 / ERR-13), 0 on any other failure
+    // (reason in `file_last_error`)
     linker.func_wrap(
         "env",
         "file_delete",
         |mut caller: Caller<'_, S>, path_ptr: i32, path_len: i32| -> i32 {
-            let path = match read_raw_string(&mut caller, path_ptr, path_len) {
-                Some(s) => s,
-                None => {
-                    error!("file_delete: Failed to read path");
+            file_error_reset();
+            let Some(path) = file_path_arg(&mut caller, "file_delete", path_ptr, path_len) else {
+                return 0;
+            };
+            debug!("file_delete: path={}", path);
+            let target = match resolve_file_path(
+                caller.data().folders(),
+                &path,
+                Access::Write,
+                Rest::Required,
+            ) {
+                Ok(t) => t,
+                // Writable folder missing cannot happen (created); a missing
+                // read-only folder is refused earlier as read-only.
+                Err(err) => {
+                    file_error_set(&err);
                     return 0;
                 }
             };
-
-            debug!("file_delete: path={}", path);
-
-            delete_file(&path)
+            match delete_text_target(&target, &path) {
+                Ok(()) => 1,
+                Err(err) => {
+                    error!("file_delete: '{}': {}", path, err.text());
+                    file_error_set(&err);
+                    0
+                }
+            }
         },
     )?;
 
@@ -633,7 +1069,7 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
 
     // file_append - Append to a file
     // Signature: (path_ptr: i32, path_len: i32, content_ptr: i32, content_len: i32) -> i32 (boolean)
-    // Returns: 1 on success, 0 on failure
+    // Returns: 1 on success, 0 on failure (reason in `file_last_error`)
     linker.func_wrap(
         "env",
         "file_append",
@@ -643,30 +1079,75 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
          content_ptr: i32,
          content_len: i32|
          -> i32 {
-            let path = match read_raw_string(&mut caller, path_ptr, path_len) {
-                Some(s) => s,
-                None => {
-                    error!("file_append: Failed to read path");
-                    return 0;
-                }
+            file_error_reset();
+            let Some(path) = file_path_arg(&mut caller, "file_append", path_ptr, path_len) else {
+                return 0;
             };
-
-            let content = match read_raw_string(&mut caller, content_ptr, content_len) {
-                Some(s) => s,
-                None => {
-                    error!("file_append: Failed to read content");
-                    return 0;
-                }
+            let Some(content) = read_raw_string(&mut caller, content_ptr, content_len) else {
+                error!("file_append: Failed to read content");
+                file_error_set(&FsError::new(FsCase::Io, "content is not readable text"));
+                return 0;
             };
-
             debug!("file_append: path={}, content_len={}", path, content.len());
-
-            append_file_with_parents(&path, &content)
+            let Some(target) =
+                file_resolve(&caller, "file_append", &path, Access::Write, Rest::Required)
+            else {
+                return 0;
+            };
+            match append_text_target(&target, &path, &content) {
+                Ok(()) => 1,
+                Err(err) => {
+                    error!("file_append: '{}': {}", path, err.text());
+                    file_error_set(&err);
+                    0
+                }
+            }
         },
     )?;
 
     // =========================================
-    // FILE EXTRAS (registry hosts = ["server"])
+    // file_write_bytes / file_read_bytes — binary-safe, same shape as _fs_*
+    // =========================================
+    //
+    // file_write_bytes: (path_ptr: i32, path_len: i32, bytes_ptr: i32) -> i32
+    //   `bytes` is a pointer to a length-prefixed byte buffer
+    //   ([4-byte LE length][bytes]); 0 on success, else the code of
+    //   `_fs_write_bytes` (1 permission / read-only, 2 disk full, 3 invalid
+    //   path or not inside a named folder, 4 parent not a folder, 5 I/O,
+    //   7 too large); the reason is in `file_last_error`.
+    // file_read_bytes: (path_ptr: i32, path_len: i32) -> i32
+    //   pointer to a [4-byte LE length][bytes] buffer; empty on failure, with
+    //   the reason in `file_last_error`.
+    linker.func_wrap(
+        "env",
+        "file_write_bytes",
+        |mut caller: Caller<'_, S>, path_ptr: i32, path_len: i32, bytes_ptr: i32| -> i32 {
+            write_bytes_call(&mut caller, Api::File, path_ptr, path_len, bytes_ptr)
+        },
+    )?;
+    linker.func_wrap(
+        "env",
+        "file_read_bytes",
+        |mut caller: Caller<'_, S>, path_ptr: i32, path_len: i32| -> i32 {
+            read_bytes_call(&mut caller, Api::File, path_ptr, path_len)
+        },
+    )?;
+
+    // file_last_error() -> i32 (length-prefixed string pointer)
+    // The reason the last failed `file_*` call on this thread gave, or ""
+    // when the last file call succeeded.
+    linker.func_wrap(
+        "env",
+        "file_last_error",
+        |mut caller: Caller<'_, S>| -> i32 {
+            let text = file_error_get();
+            write_string_to_caller(&mut caller, &text)
+        },
+    )?;
+
+    // =========================================
+    // FILE EXTRAS (registry hosts = ["server"]); every path is
+    // `<folder>/<rest>` like the calls above.
     // =========================================
 
     // file_size(string) -> i32 — bytes, -1 on error
@@ -674,13 +1155,20 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
         "env",
         "file_size",
         |mut caller: Caller<'_, S>, p: i32, l: i32| -> i32 {
-            let path = match read_raw_string(&mut caller, p, l) {
-                Some(s) => s,
-                None => return -1,
+            file_error_reset();
+            let Some(path) = file_path_arg(&mut caller, "file_size", p, l) else {
+                return -1;
             };
-            match fs::metadata(&path) {
+            let Some(target) = file_resolve(&caller, "file_size", &path, Access::Read, Rest::Required)
+            else {
+                return -1;
+            };
+            match fs::metadata(&target) {
                 Ok(m) => m.len() as i32,
-                Err(_) => -1,
+                Err(e) => {
+                    file_error_set(&classify_io_error(&e, &path));
+                    -1
+                }
             }
         },
     )?;
@@ -690,16 +1178,23 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
         "env",
         "file_list_dir",
         |mut caller: Caller<'_, S>, p: i32, l: i32| -> i32 {
-            let path = match read_raw_string(&mut caller, p, l) {
-                Some(s) => s,
-                None => return write_string_to_caller(&mut caller, "[]"),
+            file_error_reset();
+            let Some(path) = file_path_arg(&mut caller, "file_list_dir", p, l) else {
+                return write_string_to_caller(&mut caller, "[]");
             };
-            let names: Vec<String> = match fs::read_dir(&path) {
+            let Some(target) = file_resolve(&caller, "file_list_dir", &path, Access::Read, Rest::Optional)
+            else {
+                return write_string_to_caller(&mut caller, "[]");
+            };
+            let names: Vec<String> = match fs::read_dir(&target) {
                 Ok(rd) => rd
                     .filter_map(|e| e.ok())
                     .filter_map(|e| e.file_name().into_string().ok())
                     .collect(),
-                Err(_) => Vec::new(),
+                Err(e) => {
+                    file_error_set(&classify_io_error(&e, &path));
+                    Vec::new()
+                }
             };
             let json = serde_json::to_string(&names).unwrap_or_else(|_| "[]".to_string());
             write_string_to_caller(&mut caller, &json)
@@ -711,14 +1206,20 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
         "env",
         "file_mkdir",
         |mut caller: Caller<'_, S>, p: i32, l: i32| -> i32 {
-            let path = match read_raw_string(&mut caller, p, l) {
-                Some(s) => s,
-                None => return 0,
+            file_error_reset();
+            let Some(path) = file_path_arg(&mut caller, "file_mkdir", p, l) else {
+                return 0;
             };
-            if fs::create_dir_all(&path).is_ok() {
-                1
-            } else {
-                0
+            let Some(target) = file_resolve(&caller, "file_mkdir", &path, Access::Write, Rest::Optional)
+            else {
+                return 0;
+            };
+            match fs::create_dir_all(&target) {
+                Ok(()) => 1,
+                Err(e) => {
+                    file_error_set(&classify_io_error(&e, &path));
+                    0
+                }
             }
         },
     )?;
@@ -728,22 +1229,32 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
         "env",
         "file_copy",
         |mut caller: Caller<'_, S>, sp: i32, sl: i32, dp: i32, dl: i32| -> i32 {
-            let src = match read_raw_string(&mut caller, sp, sl) {
-                Some(s) => s,
-                None => return 0,
+            file_error_reset();
+            let Some(src) = file_path_arg(&mut caller, "file_copy", sp, sl) else {
+                return 0;
             };
-            let dst = match read_raw_string(&mut caller, dp, dl) {
-                Some(s) => s,
-                None => return 0,
+            let Some(dst) = file_path_arg(&mut caller, "file_copy", dp, dl) else {
+                return 0;
             };
-            if let Err(e) = ensure_parent_dir(&dst) {
-                error!("file_copy: parent dir for '{}': {}", dst, e);
+            let Some(from) = file_resolve(&caller, "file_copy", &src, Access::Read, Rest::Required)
+            else {
+                return 0;
+            };
+            let Some(to) = file_resolve(&caller, "file_copy", &dst, Access::Write, Rest::Required)
+            else {
+                return 0;
+            };
+            if let Err(err) = ensure_parent(&to, &dst) {
+                error!("file_copy: parent dir for '{}': {}", dst, err.text());
+                file_error_set(&err);
                 return 0;
             }
-            if fs::copy(&src, &dst).is_ok() {
-                1
-            } else {
-                0
+            match fs::copy(&from, &to) {
+                Ok(_) => 1,
+                Err(e) => {
+                    file_error_set(&classify_io_error(&e, &src));
+                    0
+                }
             }
         },
     )?;
@@ -753,22 +1264,33 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
         "env",
         "file_rename",
         |mut caller: Caller<'_, S>, sp: i32, sl: i32, dp: i32, dl: i32| -> i32 {
-            let src = match read_raw_string(&mut caller, sp, sl) {
-                Some(s) => s,
-                None => return 0,
+            file_error_reset();
+            let Some(src) = file_path_arg(&mut caller, "file_rename", sp, sl) else {
+                return 0;
             };
-            let dst = match read_raw_string(&mut caller, dp, dl) {
-                Some(s) => s,
-                None => return 0,
+            let Some(dst) = file_path_arg(&mut caller, "file_rename", dp, dl) else {
+                return 0;
             };
-            if let Err(e) = ensure_parent_dir(&dst) {
-                error!("file_rename: parent dir for '{}': {}", dst, e);
+            // A rename removes the source, so both sides are writes.
+            let Some(from) = file_resolve(&caller, "file_rename", &src, Access::Write, Rest::Required)
+            else {
+                return 0;
+            };
+            let Some(to) = file_resolve(&caller, "file_rename", &dst, Access::Write, Rest::Required)
+            else {
+                return 0;
+            };
+            if let Err(err) = ensure_parent(&to, &dst) {
+                error!("file_rename: parent dir for '{}': {}", dst, err.text());
+                file_error_set(&err);
                 return 0;
             }
-            if fs::rename(&src, &dst).is_ok() {
-                1
-            } else {
-                0
+            match fs::rename(&from, &to) {
+                Ok(()) => 1,
+                Err(e) => {
+                    file_error_set(&classify_io_error(&e, &src));
+                    0
+                }
             }
         },
     )?;
@@ -778,15 +1300,16 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
         "env",
         "file_is_directory",
         |mut caller: Caller<'_, S>, p: i32, l: i32| -> i32 {
-            let path = match read_raw_string(&mut caller, p, l) {
-                Some(s) => s,
-                None => return 0,
+            file_error_reset();
+            let Some(path) = file_path_arg(&mut caller, "file_is_directory", p, l) else {
+                return 0;
             };
-            if Path::new(&path).is_dir() {
-                1
-            } else {
-                0
-            }
+            let Some(target) =
+                file_resolve(&caller, "file_is_directory", &path, Access::Read, Rest::Optional)
+            else {
+                return 0;
+            };
+            target.is_dir() as i32
         },
     )?;
 
@@ -795,14 +1318,20 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
         "env",
         "file_read_binary",
         |mut caller: Caller<'_, S>, p: i32, l: i32| -> i32 {
-            let path = match read_raw_string(&mut caller, p, l) {
-                Some(s) => s,
-                None => return write_string_to_caller(&mut caller, ""),
+            file_error_reset();
+            let Some(path) = file_path_arg(&mut caller, "file_read_binary", p, l) else {
+                return write_string_to_caller(&mut caller, "");
             };
-            let bytes = match fs::read(&path) {
+            let Some(target) =
+                file_resolve(&caller, "file_read_binary", &path, Access::Read, Rest::Required)
+            else {
+                return write_string_to_caller(&mut caller, "");
+            };
+            let bytes = match read_target(&target, &path) {
                 Ok(b) => b,
-                Err(e) => {
-                    error!("file_read_binary: '{}': {}", path, e);
+                Err(err) => {
+                    error!("file_read_binary: '{}': {}", path, err.text());
+                    file_error_set(&err);
                     return write_string_to_caller(&mut caller, "");
                 }
             };
@@ -816,13 +1345,13 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
         "env",
         "file_write_binary",
         |mut caller: Caller<'_, S>, pp: i32, pl: i32, bp: i32, bl: i32| -> i32 {
-            let path = match read_raw_string(&mut caller, pp, pl) {
-                Some(s) => s,
-                None => return 0,
+            file_error_reset();
+            let Some(path) = file_path_arg(&mut caller, "file_write_binary", pp, pl) else {
+                return 0;
             };
-            let b64 = match read_raw_string(&mut caller, bp, bl) {
-                Some(s) => s,
-                None => return 0,
+            let Some(b64) = read_raw_string(&mut caller, bp, bl) else {
+                file_error_set(&FsError::new(FsCase::Io, "content is not readable text"));
+                return 0;
             };
             let bytes = match base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) {
                 Ok(b) => b,
@@ -831,138 +1360,71 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
                         "file_write_binary: base64 decode failed for '{}': {}",
                         path, e
                     );
+                    file_error_set(&FsError::new(FsCase::Io, format!("bad base64: {}", e)));
                     return 0;
                 }
             };
-            if let Err(e) = ensure_parent_dir(&path) {
-                error!("file_write_binary: parent for '{}': {}", path, e);
+            let Some(target) =
+                file_resolve(&caller, "file_write_binary", &path, Access::Write, Rest::Required)
+            else {
+                return 0;
+            };
+            if let Err(err) = check_write_size(bytes.len(), &path) {
+                file_error_set(&err);
                 return 0;
             }
-            if fs::write(&path, &bytes).is_ok() {
-                1
-            } else {
-                0
+            let result = ensure_parent(&target, &path)
+                .and_then(|_| fs::write(&target, &bytes).map_err(|e| classify_io_error(&e, &path)));
+            match result {
+                Ok(()) => 1,
+                Err(err) => {
+                    error!("file_write_binary: '{}': {}", path, err.text());
+                    file_error_set(&err);
+                    0
+                }
             }
         },
     )?;
 
-    // file_rmdir(string) -> i32 — recursive removal
+    // file_rmdir(string) -> i32 — recursive removal (never the folder itself)
     linker.func_wrap(
         "env",
         "file_rmdir",
         |mut caller: Caller<'_, S>, p: i32, l: i32| -> i32 {
-            let path = match read_raw_string(&mut caller, p, l) {
-                Some(s) => s,
-                None => return 0,
+            file_error_reset();
+            let Some(path) = file_path_arg(&mut caller, "file_rmdir", p, l) else {
+                return 0;
             };
-            if fs::remove_dir_all(&path).is_ok() {
-                1
-            } else {
-                0
+            let Some(target) = file_resolve(&caller, "file_rmdir", &path, Access::Write, Rest::Required)
+            else {
+                return 0;
+            };
+            match fs::remove_dir_all(&target) {
+                Ok(()) => 1,
+                Err(e) => {
+                    file_error_set(&classify_io_error(&e, &path));
+                    0
+                }
             }
         },
     )?;
 
     // =========================================
-    // _fs_write_bytes — binary-safe atomic write under the storage root
+    // _fs_* — frame.storage (deprecated): paths resolve inside the `data` folder
     // =========================================
     //
-    // Signature: (path_ptr: i32, path_len: i32, bytes_ptr: i32) -> i32
-    // - `path`  is (ptr, len) — a raw UTF-8 path, relative to the storage root.
-    // - `bytes` is a pointer to a length-prefixed byte buffer
+    // _fs_write_bytes: (path_ptr: i32, path_len: i32, bytes_ptr: i32) -> i32
+    //   `bytes` is a pointer to a length-prefixed byte buffer
     //   ([4-byte LE length][bytes]) — the exact layout produced by
     //   `_req_body_bytes`, so binary payloads flow request → hash → disk
-    //   verbatim without a UTF-8 detour.
-    //
-    // Returns 0 on success; non-zero on failure (codes at the top of this file;
-    // 3 invalid path, 6 unavailable, 7 too large). `_fs_last_error` carries the
-    // case and detail of the failure.
+    //   verbatim without a UTF-8 detour. Returns 0 on success; non-zero on
+    //   failure (codes at the top of this file); `_fs_last_error` carries the
+    //   case and detail.
     linker.func_wrap(
         "env",
         "_fs_write_bytes",
         |mut caller: Caller<'_, S>, path_ptr: i32, path_len: i32, bytes_ptr: i32| -> i32 {
-            fs_error_reset();
-            let fail = |err: FsError| -> i32 {
-                fs_error_set(&err);
-                err.write_code()
-            };
-            let path = match read_raw_string(&mut caller, path_ptr, path_len) {
-                Some(s) => s,
-                None => {
-                    error!("_fs_write_bytes: failed to read path");
-                    return fail(FsError::new(FsCase::InvalidPath, "path is not readable text"));
-                }
-            };
-
-            let target = match resolve_allowlisted_path(&path) {
-                Ok(p) => p,
-                Err(err) => {
-                    debug!("_fs_write_bytes: rejected path '{}': {}", path, err.text());
-                    return fail(err);
-                }
-            };
-
-            // Read the [4-byte LE length][bytes] buffer at bytes_ptr from
-            // linear memory. We must resolve `memory` here rather than call
-            // `read_length_prefixed_bytes` on a borrowed slice returned from
-            // `caller`, because that would tie up the caller borrow.
-            let memory = match caller.get_export("memory").and_then(|e| e.into_memory()) {
-                Some(m) => m,
-                None => {
-                    error!("_fs_write_bytes: no exported 'memory'");
-                    return fail(FsError::new(FsCase::Io, "module exports no memory"));
-                }
-            };
-            let data = memory.data(&caller);
-            let base = bytes_ptr as usize;
-            if base + 4 > data.len() {
-                error!("_fs_write_bytes: bytes_ptr out of bounds");
-                return fail(FsError::new(FsCase::Io, "content buffer out of bounds"));
-            }
-            let len_bytes: [u8; 4] = match data[base..base + 4].try_into() {
-                Ok(b) => b,
-                Err(_) => return fail(FsError::new(FsCase::Io, "content buffer out of bounds")),
-            };
-            let payload_len = u32::from_le_bytes(len_bytes) as usize;
-            let cap = storage_max_write_bytes();
-            if payload_len > cap {
-                error!(
-                    "SRV011: _fs_write_bytes: refused {} bytes for '{}': over the {} byte write \
-                     cap ({})",
-                    payload_len, path, cap, STORAGE_MAX_WRITE_MB_ENV
-                );
-                return fail(FsError::new(
-                    FsCase::TooLarge,
-                    format!(
-                        "{} bytes for {} is over the {} byte write limit",
-                        payload_len, path, cap
-                    ),
-                ));
-            }
-            let start = base + 4;
-            let end = start + payload_len;
-            if end > data.len() {
-                error!(
-                    "_fs_write_bytes: payload out of bounds: {}..{} (memory size: {})",
-                    start,
-                    end,
-                    data.len()
-                );
-                return fail(FsError::new(FsCase::Io, "content buffer out of bounds"));
-            }
-            let payload = data[start..end].to_vec();
-
-            debug!(
-                "_fs_write_bytes: path='{}' target='{}' bytes={}",
-                path,
-                target.display(),
-                payload.len()
-            );
-
-            match atomic_write_bytes_named(&target, &path, &payload) {
-                Ok(()) => FS_WRITE_OK,
-                Err(err) => fail(err),
-            }
+            write_bytes_call(&mut caller, Api::Storage, path_ptr, path_len, bytes_ptr)
         },
     )?;
     // Dot-notation alias (compiler >= 0.30.120 emits both forms).
@@ -970,54 +1432,22 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
     // frame.storage plugin surface (registry entry lists storage.write alias).
     linker.alias("env", "_fs_write_bytes", "env", "storage.write")?;
 
-    // =========================================
-    // _fs_read_bytes — binary-safe read under the storage root
-    // =========================================
-    //
-    // Signature: (path_ptr: i32, path_len: i32) -> i32
-    // Returns a pointer to a [4-byte LE length][bytes] buffer — same layout
-    // as `_fs_write_bytes` accepts and `_crypto_sha256_bytes` returns.
-    //
-    // On failure (including a missing file) the buffer is empty and
-    // `_fs_last_error` carries the case; on success it is "".
+    // _fs_read_bytes: (path_ptr: i32, path_len: i32) -> i32
+    //   pointer to a [4-byte LE length][bytes] buffer — same layout as
+    //   `_fs_write_bytes` accepts and `_crypto_sha256_bytes` returns. On
+    //   failure (including a missing file) the buffer is empty and
+    //   `_fs_last_error` carries the case; on success it is "".
     linker.func_wrap(
         "env",
         "_fs_read_bytes",
         |mut caller: Caller<'_, S>, path_ptr: i32, path_len: i32| -> i32 {
-            fs_error_reset();
-            let path = match read_raw_string(&mut caller, path_ptr, path_len) {
-                Some(s) => s,
-                None => {
-                    error!("_fs_read_bytes: failed to read path");
-                    fs_error_set(&FsError::new(
-                        FsCase::InvalidPath,
-                        "path is not readable text",
-                    ));
-                    return write_bytes_to_caller(&mut caller, &[]);
-                }
-            };
-
-            let result = resolve_allowlisted_path(&path).and_then(|t| read_target(&t, &path));
-            match result {
-                Ok(bytes) => {
-                    debug!("_fs_read_bytes: path='{}' bytes={}", path, bytes.len());
-                    write_bytes_to_caller(&mut caller, &bytes)
-                }
-                Err(err) => {
-                    debug!("_fs_read_bytes: '{}' failed: {}", path, err.text());
-                    fs_error_set(&err);
-                    write_bytes_to_caller(&mut caller, &[])
-                }
-            }
+            read_bytes_call(&mut caller, Api::Storage, path_ptr, path_len)
         },
     )?;
     linker.alias("env", "_fs_read_bytes", "env", "fs.read_bytes")?;
     linker.alias("env", "_fs_read_bytes", "env", "storage.read")?;
 
-    // =========================================
     // _fs_exists — regular-file existence probe
-    // =========================================
-    //
     // Signature: (path_ptr: i32, path_len: i32) -> i32
     // Returns 1 iff the path is a regular file. A missing path or a folder is
     // 0 with no error; refused paths and real failures are 0 with an error in
@@ -1037,9 +1467,13 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
                     return 0;
                 }
             };
-            match resolve_allowlisted_path(&path).and_then(|t| exists_target(&t, &path)) {
+            match resolve_storage_path(caller.data().folders(), &path, Access::Read)
+                .and_then(|t| exists_target(&t, &path))
+            {
                 Ok(true) => 1,
                 Ok(false) => 0,
+                // A data folder that does not exist yet holds no files.
+                Err(err) if err.case == FsCase::NotFound => 0,
                 Err(err) => {
                     fs_error_set(&err);
                     0
@@ -1050,10 +1484,7 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
     linker.alias("env", "_fs_exists", "env", "fs.exists")?;
     linker.alias("env", "_fs_exists", "env", "storage.exists")?;
 
-    // =========================================
-    // _fs_delete — file removal under the storage root
-    // =========================================
-    //
+    // _fs_delete — file removal inside the data folder
     // Signature: (path_ptr: i32, path_len: i32) -> i32
     // Returns 1 when a file was removed. A missing path or a folder is 0 with
     // no error; refused paths and real failures are 0 with an error in
@@ -1073,7 +1504,9 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
                     return 0;
                 }
             };
-            match resolve_allowlisted_path(&path).and_then(|t| delete_target(&t, &path)) {
+            match resolve_storage_path(caller.data().folders(), &path, Access::Write)
+                .and_then(|t| delete_target(&t, &path))
+            {
                 Ok(true) => {
                     debug!("_fs_delete: removed '{}'", path);
                     1
@@ -1090,10 +1523,7 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
     linker.alias("env", "_fs_delete", "env", "fs.delete")?;
     linker.alias("env", "_fs_delete", "env", "storage.delete")?;
 
-    // =========================================
     // _fs_last_error — failure of the last _fs_* call on this thread
-    // =========================================
-    //
     // Signature: () -> i32 (length-prefixed string pointer)
     // "<case>: <detail>", or "" when the last `_fs_*` call succeeded.
     linker.func_wrap(
@@ -1107,6 +1537,7 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
 
     Ok(())
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -1432,17 +1863,27 @@ mod tests {
     }
 
     #[test]
-    fn fs_write_bytes_rejects_when_root_unset() {
+    fn fs_write_bytes_without_root_variables_uses_the_data_folder_in_cwd() {
+        // Fixed: decision 05 C2 — with no root variable the data folder is
+        // `data/` under the working directory, not `unavailable`.
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let tmp = TempDir::new().unwrap();
         let _env = EnvGuard::unset();
+        let target = resolve_allowlisted_path("anywhere.bin");
+        match target {
+            Ok(p) => assert!(p.ends_with("data/anywhere.bin"), "{}", p.display()),
+            // `data/` does not exist in the test's working directory: a read finds no folder.
+            Err(e) => assert_eq!(e.case, FsCase::NotFound),
+        }
+    }
 
-        // Updated: convergence decision lib-storage STO-06 — no root is
-        // `unavailable` (code 6), not an invalid path.
-        let _ = tmp;
-        let err = resolve_allowlisted_path("anywhere.bin").unwrap_err();
-        assert_eq!(err.write_code(), FS_WRITE_ERR_UNAVAILABLE);
-        assert_eq!(err.case, FsCase::Unavailable);
+    #[test]
+    fn fs_calls_without_a_data_folder_are_unavailable() {
+        // Decision 05 C4: `_fs_*` resolve inside the data folder; an app that
+        // does not list one (or whose section was malformed) has none.
+        let table = FolderTable::empty();
+        let e = resolve_storage_path(&table, "a.bin", Access::Write).unwrap_err();
+        assert_eq!(e.case, FsCase::Unavailable);
+        assert_eq!(e.write_code(), FS_WRITE_ERR_UNAVAILABLE);
     }
 
     #[test]
@@ -1619,35 +2060,41 @@ mod tests {
     }
 
     #[test]
-    fn no_root_configured_is_unavailable() {
+    fn no_root_variable_means_data_under_the_working_directory() {
+        // Fixed: decision 05 C2 — was `unavailable: no storage root configured`.
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _env = EnvGuard::unset();
-        let e = refused("a.txt");
-        assert_eq!(e.case, FsCase::Unavailable);
+        let folder = FolderTable::default_table().get("data").unwrap().clone();
         assert_eq!(
-            e.text(),
-            "unavailable: no storage root configured (set FRAME_STORAGE_ROOT)"
+            FolderTable::location(&folder),
+            std::env::current_dir().unwrap().join("data")
         );
-        assert_eq!(e.write_code(), FS_WRITE_ERR_UNAVAILABLE);
     }
 
     #[test]
-    fn empty_root_variable_is_unavailable() {
+    fn empty_root_variable_is_ignored() {
+        // Fixed: decision 05 C2 — an empty variable falls through to `data/` in cwd.
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _env = EnvGuard::capture();
         std::env::set_var(STORAGE_ROOT_ENV, "");
         std::env::remove_var(LEGACY_STORAGE_ROOT_ENV);
-        assert_eq!(refused("a.txt").case, FsCase::Unavailable);
+        let folder = FolderTable::default_table().get("data").unwrap().clone();
+        assert_eq!(
+            FolderTable::location(&folder),
+            std::env::current_dir().unwrap().join("data")
+        );
     }
 
     #[test]
-    fn missing_root_folder_is_unavailable() {
+    fn missing_root_folder_reads_as_no_file() {
+        // Fixed: decision 05 C2 — a missing folder is `notFound` on a read
+        // (and is created on the first write), not `unavailable`.
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = TempDir::new().unwrap();
         let _env = EnvGuard::set_storage_root(&tmp.path().join("does-not-exist"), None);
         let e = refused("a.txt");
-        assert_eq!(e.case, FsCase::Unavailable);
-        assert!(e.detail.starts_with("storage root "), "{}", e.detail);
+        assert_eq!(e.case, FsCase::NotFound);
+        assert_eq!(e.file_text(), "no file");
     }
 
     #[test]
@@ -1829,5 +2276,255 @@ mod tests {
         assert_eq!(fs_error_get(), "notFound: no file at a");
         fs_error_reset();
         assert_eq!(fs_error_get(), "");
+    }
+
+    // ---------- decision 05: named folders ----------
+
+    fn folder(name: &str, path: &str, read_only: bool) -> Folder {
+        Folder {
+            name: name.to_string(),
+            path: path.to_string(),
+            read_only,
+        }
+    }
+
+    /// A table with `uploads` (writable) and `config` (read-only), both moved
+    /// into fresh temp folders by `CLEAN_FOLDER_*`. Holds the env lock.
+    struct NamedFolders {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        _uploads: TempDir,
+        _config: TempDir,
+        uploads: PathBuf,
+        config: PathBuf,
+        table: FolderTable,
+    }
+
+    impl NamedFolders {
+        fn new() -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let uploads = TempDir::new().unwrap();
+            let config = TempDir::new().unwrap();
+            std::env::set_var("CLEAN_FOLDER_UPLOADS", uploads.path());
+            std::env::set_var("CLEAN_FOLDER_CONFIG", config.path());
+            Self {
+                _lock: lock,
+                uploads: uploads.path().canonicalize().unwrap(),
+                config: config.path().canonicalize().unwrap(),
+                _uploads: uploads,
+                _config: config,
+                table: FolderTable::from_folders(vec![
+                    folder("uploads", "data/uploads", false),
+                    folder("config", "config", true),
+                ]),
+            }
+        }
+    }
+
+    impl Drop for NamedFolders {
+        fn drop(&mut self) {
+            std::env::remove_var("CLEAN_FOLDER_UPLOADS");
+            std::env::remove_var("CLEAN_FOLDER_CONFIG");
+        }
+    }
+
+    fn resolve_rw(t: &FolderTable, path: &str, a: Access) -> Result<PathBuf, FsError> {
+        resolve_file_path(t, path, a, Rest::Required)
+    }
+
+    #[test]
+    fn named_folder_path_resolves_inside_its_folder() {
+        let n = NamedFolders::new();
+        let t = resolve_rw(&n.table, "uploads/a/b.txt", Access::Write).unwrap();
+        assert_eq!(t, n.uploads.join("a/b.txt"));
+        let t = resolve_rw(&n.table, "config/x.txt", Access::Read).unwrap();
+        assert_eq!(t, n.config.join("x.txt"));
+    }
+
+    #[test]
+    fn unknown_folder_name_is_not_inside_a_named_folder() {
+        let n = NamedFolders::new();
+        for p in ["photos/a.txt", "a.txt", "Uploads/a.txt"] {
+            let e = resolve_rw(&n.table, p, Access::Read).unwrap_err();
+            assert_eq!(e.case, FsCase::OutsideFolders, "{}", p);
+            assert_eq!(e.file_text(), "not inside a named folder");
+        }
+    }
+
+    #[test]
+    fn dotdot_and_absolute_paths_are_not_inside_a_named_folder() {
+        let n = NamedFolders::new();
+        for p in [
+            "../../.env",
+            "..",
+            "uploads/../config/x.txt",
+            "uploads/a/../../b",
+            "uploads\\..\\x",
+            "/etc/passwd",
+            "\\share\\x",
+        ] {
+            let e = resolve_rw(&n.table, p, Access::Read).unwrap_err();
+            assert_eq!(e.case, FsCase::OutsideFolders, "{}", p);
+        }
+    }
+
+    #[test]
+    fn nul_empty_and_folder_only_paths_are_invalid() {
+        let n = NamedFolders::new();
+        for p in ["uploads/a\0b", "", "uploads", "uploads/", "uploads/."] {
+            let e = resolve_rw(&n.table, p, Access::Read).unwrap_err();
+            assert_eq!(e.case, FsCase::InvalidPath, "{:?}", p);
+            assert_eq!(e.file_text(), "invalid path");
+        }
+        // A folder-only path is fine where the folder itself is the target.
+        assert!(resolve_file_path(&n.table, "uploads", Access::Read, Rest::Optional).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_escape_is_not_inside_a_named_folder() {
+        let n = NamedFolders::new();
+        let outside = TempDir::new().unwrap();
+        fs::write(outside.path().join("secret.txt"), "s").unwrap();
+        std::os::unix::fs::symlink(outside.path(), n.uploads.join("link")).unwrap();
+        let e = resolve_rw(&n.table, "uploads/link/secret.txt", Access::Read).unwrap_err();
+        assert_eq!(e.case, FsCase::OutsideFolders);
+        // A symlink to a file outside is refused too.
+        std::os::unix::fs::symlink(outside.path().join("secret.txt"), n.uploads.join("f")).unwrap();
+        assert_eq!(
+            resolve_rw(&n.table, "uploads/f", Access::Read).unwrap_err().case,
+            FsCase::OutsideFolders
+        );
+        // A dangling symlink pointing outside cannot be written through.
+        std::os::unix::fs::symlink(outside.path().join("new.txt"), n.uploads.join("d")).unwrap();
+        assert_eq!(
+            resolve_rw(&n.table, "uploads/d", Access::Write).unwrap_err().case,
+            FsCase::OutsideFolders
+        );
+        // A symlink that stays inside the folder is fine.
+        fs::write(n.uploads.join("real.txt"), "r").unwrap();
+        std::os::unix::fs::symlink(n.uploads.join("real.txt"), n.uploads.join("ok")).unwrap();
+        assert!(resolve_rw(&n.table, "uploads/ok", Access::Read).is_ok());
+    }
+
+    #[test]
+    fn read_only_folder_refuses_write_append_delete_and_write_bytes() {
+        let n = NamedFolders::new();
+        fs::write(n.config.join("x.txt"), "keep").unwrap();
+        let e = resolve_rw(&n.table, "config/x.txt", Access::Write).unwrap_err();
+        assert_eq!(e.case, FsCase::ReadOnly);
+        assert_eq!(e.file_text(), "folder config is read-only");
+        assert_eq!(e.write_code(), FS_WRITE_ERR_PERMISSION);
+        // Reads still work, and the file is untouched.
+        let t = resolve_rw(&n.table, "config/x.txt", Access::Read).unwrap();
+        assert_eq!(read_text_target(&t, "config/x.txt").unwrap(), "keep");
+    }
+
+    #[test]
+    fn writable_folder_is_created_on_first_write_and_missing_read_only_reads_no_file() {
+        let n = NamedFolders::new();
+        let fresh = n.uploads.join("not-yet");
+        std::env::set_var("CLEAN_FOLDER_UPLOADS", &fresh);
+        let e = resolve_rw(&n.table, "uploads/a.txt", Access::Read).unwrap_err();
+        assert_eq!(e.file_text(), "no file");
+        assert!(!fresh.exists(), "a read does not create the folder");
+        let t = resolve_rw(&n.table, "uploads/a.txt", Access::Write).unwrap();
+        assert!(fresh.is_dir(), "the first write creates the folder");
+        write_text_target(&t, "uploads/a.txt", "hi").unwrap();
+        assert_eq!(fs::read_to_string(fresh.join("a.txt")).unwrap(), "hi");
+
+        std::env::set_var("CLEAN_FOLDER_CONFIG", n.config.join("missing"));
+        let e = resolve_rw(&n.table, "config/x.txt", Access::Read).unwrap_err();
+        assert_eq!(e.file_text(), "no file");
+    }
+
+    #[test]
+    fn env_override_beats_data_fallbacks_and_default_is_data_in_cwd() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvGuard::capture();
+        let a = TempDir::new().unwrap();
+        let b = TempDir::new().unwrap();
+        let c = TempDir::new().unwrap();
+        let data = folder("data", "data", false);
+        std::env::remove_var(STORAGE_ROOT_ENV);
+        std::env::remove_var(LEGACY_STORAGE_ROOT_ENV);
+        std::env::remove_var("CLEAN_FOLDER_DATA");
+        assert_eq!(
+            FolderTable::location(&data),
+            std::env::current_dir().unwrap().join("data")
+        );
+        std::env::set_var(LEGACY_STORAGE_ROOT_ENV, a.path());
+        assert_eq!(FolderTable::location(&data), a.path());
+        std::env::set_var(STORAGE_ROOT_ENV, b.path());
+        assert_eq!(FolderTable::location(&data), b.path());
+        std::env::set_var("CLEAN_FOLDER_DATA", c.path());
+        assert_eq!(FolderTable::location(&data), c.path());
+        std::env::remove_var("CLEAN_FOLDER_DATA");
+        // The fallbacks apply to `data` only.
+        let other = folder("uploads", "up", false);
+        std::env::remove_var("CLEAN_FOLDER_UPLOADS");
+        assert_eq!(
+            FolderTable::location(&other),
+            std::env::current_dir().unwrap().join("up")
+        );
+    }
+
+    #[test]
+    fn malformed_section_fails_closed_and_missing_section_defaults() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let bad = FolderTable::from_section(Some(b"{nope"));
+        let e = resolve_rw(&bad, "data/a.txt", Access::Read).unwrap_err();
+        assert_eq!(e.case, FsCase::OutsideFolders);
+        let e = resolve_rw(&bad, "data/a.txt", Access::Write).unwrap_err();
+        assert_eq!(e.case, FsCase::OutsideFolders);
+        let none = FolderTable::from_section(None);
+        assert!(parse_file_path(&none, "data/a.txt", Rest::Required).is_ok());
+    }
+
+    #[test]
+    fn file_error_texts_follow_the_contract() {
+        let cases = [
+            (FsCase::OutsideFolders, "x", "not inside a named folder"),
+            (FsCase::ReadOnly, "config", "folder config is read-only"),
+            (FsCase::NotFound, "x", "no file"),
+            (FsCase::PermissionDenied, "x", "permission denied"),
+            (FsCase::NoSpace, "x", "disk full"),
+            (FsCase::NotADirectory, "x", "not a folder"),
+            (FsCase::InvalidPath, "x", "invalid path"),
+            (FsCase::NotText, "x", "not text"),
+            (FsCase::TooLarge, "x", "too large"),
+            (FsCase::Io, "boom", "io: boom"),
+        ];
+        for (case, detail, want) in cases {
+            assert_eq!(FsError::new(case, detail).file_text(), want);
+        }
+        file_error_set(&FsError::new(FsCase::NotFound, "x"));
+        assert_eq!(file_error_get(), "no file");
+        file_error_reset();
+        assert_eq!(file_error_get(), "");
+    }
+
+    #[test]
+    fn text_read_of_non_utf8_is_not_text_and_delete_of_a_folder_fails() {
+        let tmp = TempDir::new().unwrap();
+        let p = tmp.path().join("b.dat");
+        fs::write(&p, [0xffu8, 0xfe]).unwrap();
+        assert_eq!(read_text_target(&p, "b.dat").unwrap_err().file_text(), "not text");
+        assert!(delete_text_target(tmp.path(), "d").is_err());
+    }
+
+    #[test]
+    fn fs_calls_resolve_inside_the_data_folder_of_the_table() {
+        let n = NamedFolders::new();
+        let table = FolderTable::from_folders(vec![folder("data", "data", false)]);
+        std::env::set_var("CLEAN_FOLDER_DATA", &n.uploads);
+        let t = resolve_storage_path(&table, "x/y.bin", Access::Write).unwrap();
+        std::env::remove_var("CLEAN_FOLDER_DATA");
+        assert_eq!(t, n.uploads.join("x/y.bin"));
+        // A read-only data folder refuses `_fs_*` writes.
+        let ro = FolderTable::from_folders(vec![folder("data", "data", true)]);
+        assert_eq!(
+            resolve_storage_path(&ro, "x", Access::Write).unwrap_err().write_code(),
+            FS_WRITE_ERR_PERMISSION
+        );
     }
 }

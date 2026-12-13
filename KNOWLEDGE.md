@@ -40,3 +40,17 @@ Known considerations and areas to watch. Read before modifying server code.
 
 - Windows process checking (`core/frame.rs`) — not yet implemented
 - Plugin checksum verification (`plugin/registry.rs`) — planned
+
+## File access resolver (decision 05)
+
+- One resolver serves every file call: `resolve_in_folder` in
+  `host-bridge/src/wasm_linker/file_io.rs`. `file_*` paths are `<folder>/<rest>`
+  (`parse_file_path`); `_fs_*` paths are relative to the `data` folder
+  (`resolve_storage_path`, deprecated).
+- The folder table is per module: `src/permissions.rs::parse_folders` reads the
+  `clean:folders` section at load, `WasmInstance` keeps it, and every request's
+  `WasmState.folders` gets a copy (`WasmStateCore::folders`). Folder locations
+  (env variables) are read when a path is resolved, not at load.
+- `file_last_error` and `_fs_last_error` are separate thread-local slots.
+- A dangling symlink on the way is refused (writing through it would create a
+  file at its target); keep that check when touching the resolver.

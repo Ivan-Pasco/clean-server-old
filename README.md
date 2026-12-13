@@ -139,7 +139,7 @@ and `register_bridge_fn!` on the current source; treat as rough):
 | `db.*` | 19 | SQL query/exec, transactions, connection state |
 | `time.*` | 16 | Epoch, ISO, timezone offsets, sleep |
 | `crypto.*` | 16 | Hashing, HMAC, UUID, random, JWT helpers |
-| `file.*` / `fs.*` | 17 | File I/O, incl. storage bridges (`_fs_write_bytes`, `_fs_read_bytes`, `_fs_exists`, `_fs_delete`, `_fs_last_error`) |
+| `file.*` / `fs.*` | 20 | File I/O inside named folders (`file_read_bytes`, `file_write_bytes`, `file_last_error`, see below), plus the deprecated storage bridges (`_fs_write_bytes`, `_fs_read_bytes`, `_fs_exists`, `_fs_delete`, `_fs_last_error`) |
 | `print*` / `console.*` | 11 | Stdout formatting for primitives |
 | `env.*` | 7 | Environment variables, `NODE_ENV` |
 | `input.*` | 5 | Stdin readers (for CLI/test entry points) |
@@ -521,3 +521,24 @@ at your option.
 - Complete Host Bridge implementation
 - Multi-platform support (Linux, macOS, Windows)
 - Production-ready performance and security
+
+## File access: named folders
+
+Every `file.*` call reaches only the folders the app names in its manifest
+(`folders:`); a path is `<folder>/<rest>`. The compiler writes the list in a
+`clean:folders` WASM section and the server reads it when the module loads.
+A module without the section gets one writable folder, `data`; a section that
+is not valid JSON gives an empty table and every file call fails (fail closed).
+
+Where a folder lives on disk, first match wins:
+
+1. `CLEAN_FOLDER_<NAME>` (name upper-cased), e.g. `CLEAN_FOLDER_UPLOADS=/var/lib/app/uploads`
+2. `data` only: `FRAME_STORAGE_ROOT`, then `CLEAN_FS_WRITE_ROOT`
+3. the folder's `path` under the server's working directory
+
+A writable folder is created on the first write. `..`, absolute paths, a first
+part that is not a folder name, and symbolic links that lead outside the
+folder are refused with `not inside a named folder`; writes to a read-only
+folder fail with `folder <name> is read-only`. `file_last_error` returns the
+reason of the last failed file call. The old `_fs_*` storage functions are
+deprecated and resolve inside the `data` folder.

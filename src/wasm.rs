@@ -5,7 +5,7 @@
 use crate::bridge::create_linker;
 use crate::error::{RuntimeError, RuntimeResult};
 use crate::error_reporting::{self, WasmParseReport};
-use crate::permissions::{PermissionGate, parse_permissions};
+use crate::permissions::{PermissionGate, parse_folders, parse_permissions};
 use crate::router::SharedRouter;
 use crate::session::{SessionConfig, SharedSessionStore, create_session_store};
 use host_bridge::{DbBridge, WasmMemory, WasmStateCore};
@@ -282,6 +282,9 @@ pub struct WasmState {
     /// Bridge function permission gate derived from the `clean:permissions`
     /// custom section of the loaded WASM module.
     pub permission_gate: PermissionGate,
+    /// Named folders for the `file_*` imports, from the `clean:folders`
+    /// custom section of the loaded module (decision 05).
+    pub folders: Arc<host_bridge::FolderTable>,
     /// Resource limits for this Store (memory, tables, instances)
     pub limits: StoreLimits,
     /// Accumulated stylesheet hrefs for injection into the response <head> (deduplicated)
@@ -629,6 +632,7 @@ impl WasmState {
             component_registry: create_shared_component_registry(),
             callbacks: Arc::new(Vec::new()),
             permission_gate: PermissionGate::allow_all(),
+            folders: Arc::new(host_bridge::FolderTable::default_table()),
             limits: build_store_limits(DEFAULT_MEMORY_LIMIT),
             pending_head_links: Vec::new(),
             mcp: create_shared_mcp_bridge_state(),
@@ -672,6 +676,7 @@ impl WasmState {
             component_registry: create_shared_component_registry(),
             callbacks: Arc::new(Vec::new()),
             permission_gate: PermissionGate::allow_all(),
+            folders: Arc::new(host_bridge::FolderTable::default_table()),
             limits: build_store_limits(DEFAULT_MEMORY_LIMIT),
             pending_head_links: Vec::new(),
             mcp: create_shared_mcp_bridge_state(),
@@ -725,6 +730,7 @@ impl WasmState {
             component_registry,
             callbacks: Arc::new(Vec::new()),
             permission_gate,
+            folders: Arc::new(host_bridge::FolderTable::default_table()),
             limits: build_store_limits(memory_limit),
             pending_head_links: Vec::new(),
             mcp: create_shared_mcp_bridge_state(),
@@ -867,6 +873,10 @@ impl WasmStateCore for WasmState {
         &self.memory
     }
 
+    fn folders(&self) -> &host_bridge::FolderTable {
+        &self.folders
+    }
+
     fn memory_mut(&mut self) -> &mut WasmMemory {
         &mut self.memory
     }
@@ -928,6 +938,10 @@ pub struct WasmInstance {
     callbacks: parking_lot::Mutex<Arc<Vec<crate::build_manifest::CallbackContract>>>,
     /// Bridge function permission gate parsed from the loaded WASM binary
     permission_gate: PermissionGate,
+    /// Folder table parsed from the `clean:folders` section (decision 05).
+    /// One server process serves one module, and the table is per instance
+    /// state, copied into every request's `WasmState`.
+    folders: Arc<host_bridge::FolderTable>,
     /// Memory limit in bytes for each Store
     memory_limit: usize,
     /// Snapshot exports and data-segment extent of the instrumented module.
@@ -1063,6 +1077,7 @@ impl WasmInstance {
         // Parse the clean:permissions custom section before compiling so we
         // have the gate available before any bridge function can be called.
         let permission_gate = parse_permissions(wasm_bytes, "main");
+        let folders = Arc::new(parse_folders(wasm_bytes));
 
         if permission_gate.is_enforcing() {
             info!(
@@ -1149,6 +1164,7 @@ impl WasmInstance {
             component_registry: create_shared_component_registry(),
             callbacks: parking_lot::Mutex::new(Arc::new(Vec::new())),
             permission_gate,
+            folders,
             memory_limit,
             snapshot_layout,
             startup_snapshot: parking_lot::RwLock::new(None),
@@ -1201,6 +1217,7 @@ impl WasmInstance {
         state.jobs_state = self.jobs_state.clone();
         state.locale_state = self.locale_state.clone();
         state.runtime_config = self.runtime_config.clone();
+        state.folders = self.folders.clone();
         state.roles_store = self.roles_store.clone();
         state.smtp_state = self.smtp_state.clone();
         let mut store = Store::new(&self.engine, state);

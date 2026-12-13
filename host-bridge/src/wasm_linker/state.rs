@@ -62,6 +62,13 @@ pub trait WasmStateCore: Send + 'static {
         false
     }
 
+    /// The named folders this module may reach with the `file_*` imports
+    /// (decision 05). The default is the table of a module with no
+    /// `clean:folders` section: one writable `data` folder.
+    fn folders(&self) -> &crate::folders::FolderTable {
+        crate::folders::default_folder_table()
+    }
+
     /// Get database bridge (optional, returns None by default)
     fn db_bridge(&self) -> Option<SharedDbBridge> {
         None
@@ -398,6 +405,8 @@ pub struct WasmState {
     pub async_tasks: AsyncTaskQueue,
     /// Input functions read stdin (see `WasmStateCore::stdin_input`)
     pub stdin_input: bool,
+    /// Named folders for the `file_*` imports (decision 05)
+    pub folders: Arc<crate::folders::FolderTable>,
 }
 
 /// Router interface for HTTP server integration
@@ -430,6 +439,7 @@ impl WasmState {
             last_insert_id: None,
             async_tasks: AsyncTaskQueue::new(),
             stdin_input: false,
+            folders: Arc::new(crate::folders::FolderTable::default_table()),
         }
     }
 
@@ -448,6 +458,7 @@ impl WasmState {
             last_insert_id: None,
             async_tasks: AsyncTaskQueue::new(),
             stdin_input: false,
+            folders: Arc::new(crate::folders::FolderTable::default_table()),
         }
     }
 
@@ -495,6 +506,10 @@ impl WasmStateCore for WasmState {
 
     fn stdin_input(&self) -> bool {
         self.stdin_input
+    }
+
+    fn folders(&self) -> &crate::folders::FolderTable {
+        &self.folders
     }
 
     fn db_bridge(&self) -> Option<SharedDbBridge> {

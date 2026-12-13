@@ -140,6 +140,30 @@ pub fn parse_permissions(wasm_bytes: &[u8], module_name: &str) -> PermissionGate
     PermissionGate::allow_all()
 }
 
+/// Read the `clean:folders` custom section (decision 05, named folders) from
+/// raw WASM bytes and build the module's folder table.
+///
+/// | Situation | Result |
+/// |---|---|
+/// | No section (older compiler) | Default table: one writable `data` folder |
+/// | Section present and valid | The listed folders |
+/// | Section present but not valid | Empty table: every file call fails (fail closed), logged |
+/// | `wasm_bytes` is not a valid WASM binary | Default table (the module will not load anyway) |
+pub fn parse_folders(wasm_bytes: &[u8]) -> host_bridge::FolderTable {
+    use wasmparser::{Parser, Payload};
+
+    for payload in Parser::new(0).parse_all(wasm_bytes) {
+        match payload {
+            Ok(Payload::CustomSection(section)) if section.name() == host_bridge::FOLDERS_SECTION_NAME => {
+                return host_bridge::FolderTable::from_section(Some(section.data()));
+            }
+            Ok(_) => continue,
+            Err(_) => break,
+        }
+    }
+    host_bridge::FolderTable::from_section(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,5 +327,29 @@ mod tests {
             gate.check("_session_get"),
             "Allowed function should return true"
         );
+    }
+
+    #[test]
+    fn parse_folders_reads_the_section() {
+        let json = br#"{"version":1,"folders":[{"name":"uploads","path":"data/uploads","readOnly":false},{"name":"config","path":"config","readOnly":true}]}"#;
+        let wasm = wasm_with_custom_section("clean:folders", json);
+        let t = parse_folders(&wasm);
+        assert!(!t.get("uploads").unwrap().read_only);
+        assert!(t.get("config").unwrap().read_only);
+        assert!(t.get("data").is_none());
+    }
+
+    #[test]
+    fn parse_folders_defaults_without_a_section() {
+        let t = parse_folders(EMPTY_WASM);
+        assert!(t.get("data").is_some());
+        let other = wasm_with_custom_section("clean:permissions", b"[]");
+        assert!(parse_folders(&other).get("data").is_some());
+    }
+
+    #[test]
+    fn parse_folders_fails_closed_on_a_malformed_section() {
+        let wasm = wasm_with_custom_section("clean:folders", b"{not json");
+        assert!(parse_folders(&wasm).is_empty());
     }
 }

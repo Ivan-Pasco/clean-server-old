@@ -12,6 +12,19 @@ use clean_server::wasm::WasmState;
 use std::sync::Arc;
 use wasmtime::{Engine, Instance, Module, Store};
 
+// Fixed: decision 05 — file paths are `<folder>/<rest>`, so these tests use the
+// default `data` folder, moved into a temp folder with CLEAN_FOLDER_DATA.
+fn data_dir() -> &'static std::path::Path {
+    static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let d = tempfile::tempdir().unwrap();
+        // SAFETY: set once before any file call runs in this test binary.
+        unsafe { std::env::set_var("CLEAN_FOLDER_DATA", d.path()) };
+        d
+    })
+    .path()
+}
+
 const WAT: &str = r#"
 (module
   (import "env" "file_read" (func $read (param i32 i32 i32) (result i32)))
@@ -57,19 +70,21 @@ fn lp_len(store: &mut Store<WasmState>, instance: &Instance, ptr: i32) -> u32 {
 
 #[test]
 fn file_read_failures_return_the_null_pointer() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = data_dir();
     let (mut store, instance) = setup();
 
-    let missing = dir.path().join("missing.txt");
-    let p = missing.to_str().unwrap().as_bytes();
+    let missing = dir.join("missing.txt");
+    let p = b"data/missing.txt";
+    let _ = &missing;
     assert_eq!(call(&mut store, &instance, "read", p), 0, "missing file");
 
-    let binary = dir.path().join("bin.dat");
+    let binary = dir.join("bin.dat");
     std::fs::write(&binary, [0xffu8, 0xfe]).unwrap();
-    let p = binary.to_str().unwrap().as_bytes();
+    let p = b"data/bin.dat";
     assert_eq!(call(&mut store, &instance, "read", p), 0, "not UTF-8");
 
-    let p = dir.path().to_str().unwrap().as_bytes();
+    std::fs::create_dir_all(dir.join("readdir")).unwrap();
+    let p = b"data/readdir";
     assert_eq!(call(&mut store, &instance, "read", p), 0, "a directory");
 
     // A path that is not UTF-8 cannot be read from memory.
@@ -82,26 +97,26 @@ fn file_read_failures_return_the_null_pointer() {
 
 #[test]
 fn file_read_of_an_empty_file_is_an_empty_string() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = data_dir();
     let (mut store, instance) = setup();
-    let empty = dir.path().join("empty.txt");
+    let empty = dir.join("empty.txt");
     std::fs::write(&empty, "").unwrap();
     let ptr = call(
         &mut store,
         &instance,
         "read",
-        empty.to_str().unwrap().as_bytes(),
+        b"data/empty.txt",
     );
     assert!(ptr > 0, "an existing empty file is not a failure");
     assert_eq!(lp_len(&mut store, &instance, ptr), 0);
 
-    let full = dir.path().join("full.txt");
+    let full = dir.join("full.txt");
     std::fs::write(&full, "abc").unwrap();
     let ptr = call(
         &mut store,
         &instance,
         "read",
-        full.to_str().unwrap().as_bytes(),
+        b"data/full.txt",
     );
     assert!(ptr > 0);
     assert_eq!(lp_len(&mut store, &instance, ptr), 3);
@@ -109,26 +124,28 @@ fn file_read_of_an_empty_file_is_an_empty_string() {
 
 #[test]
 fn file_delete_of_a_missing_file_succeeds() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = data_dir();
     let (mut store, instance) = setup();
-    let missing = dir.path().join("missing.txt");
-    let p = missing.to_str().unwrap().as_bytes();
+    let missing = dir.join("missing.txt");
+    let _ = &missing;
+    let p = b"data/missing.txt";
     assert_eq!(call(&mut store, &instance, "delete", p), 1);
 
-    let f = dir.path().join("f.txt");
+    let f = dir.join("f.txt");
     std::fs::write(&f, "x").unwrap();
     assert_eq!(
         call(
             &mut store,
             &instance,
             "delete",
-            f.to_str().unwrap().as_bytes()
+            b"data/f.txt"
         ),
         1
     );
     assert!(!f.exists());
 
     // Not a file (a directory): a real failure.
-    let p = dir.path().to_str().unwrap().as_bytes();
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let p = b"data/sub";
     assert_eq!(call(&mut store, &instance, "delete", p), 0);
 }
