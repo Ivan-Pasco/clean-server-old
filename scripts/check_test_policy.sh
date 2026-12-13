@@ -63,6 +63,7 @@ TIER2_FILES=(
   library_bridges_test.rs
   binary_bridges_test.rs
   file_failure_bridge_test.rs
+  named_folders_bridge_test.rs
   json_roundtrip_property_test.rs
 )
 

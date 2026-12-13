@@ -184,7 +184,10 @@ fn file_calls_stay_inside_their_named_folders() {
     // Write, read, append, exists, delete inside a writable folder.
     assert_eq!(r.call4("write", "uploads/a/hello.txt", "hi"), 1);
     assert_eq!(r.last_error(), "");
-    assert_eq!(std::fs::read_to_string(r.uploads.join("a/hello.txt")).unwrap(), "hi");
+    assert_eq!(
+        std::fs::read_to_string(r.uploads.join("a/hello.txt")).unwrap(),
+        "hi"
+    );
     assert_eq!(r.call4("append", "uploads/a/hello.txt", "!"), 1);
     assert_eq!(r.read("uploads/a/hello.txt").as_deref(), Some("hi!"));
     assert_eq!(r.call2("exists", "uploads/a/hello.txt"), 1);
@@ -198,7 +201,12 @@ fn file_calls_stay_inside_their_named_folders() {
     assert_eq!(r.last_error(), "no file");
 
     // Not inside a named folder: unknown name, `..`, absolute.
-    for p in ["photos/a.txt", "../../.env", "uploads/../config/x", "/etc/passwd"] {
+    for p in [
+        "photos/a.txt",
+        "../../.env",
+        "uploads/../config/x",
+        "/etc/passwd",
+    ] {
         assert_eq!(r.read(p), None, "{}", p);
         assert_eq!(r.last_error(), "not inside a named folder", "{}", p);
         assert_eq!(r.call4("write", p, "x"), 0, "{}", p);
@@ -221,7 +229,10 @@ fn file_calls_stay_inside_their_named_folders() {
     assert_eq!(r.last_error(), "folder config is read-only");
     assert_eq!(r.write_bytes("wbytes", "config/y.bin", b"no"), 1);
     assert_eq!(r.last_error(), "folder config is read-only");
-    assert_eq!(std::fs::read_to_string(r.config.join("x.txt")).unwrap(), "keep");
+    assert_eq!(
+        std::fs::read_to_string(r.config.join("x.txt")).unwrap(),
+        "keep"
+    );
     assert!(!r.config.join("y.bin").exists());
 
     // Not text.
@@ -251,5 +262,8 @@ fn file_calls_stay_inside_their_named_folders() {
 
     // `_fs_*` still works, inside the `data` folder.
     assert_eq!(r.write_bytes("fswrite", "artifacts/z.bin", b"zz"), 0);
-    assert_eq!(std::fs::read(r.data.join("artifacts/z.bin")).unwrap(), b"zz");
+    assert_eq!(
+        std::fs::read(r.data.join("artifacts/z.bin")).unwrap(),
+        b"zz"
+    );
 }

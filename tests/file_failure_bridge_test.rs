@@ -101,23 +101,13 @@ fn file_read_of_an_empty_file_is_an_empty_string() {
     let (mut store, instance) = setup();
     let empty = dir.join("empty.txt");
     std::fs::write(&empty, "").unwrap();
-    let ptr = call(
-        &mut store,
-        &instance,
-        "read",
-        b"data/empty.txt",
-    );
+    let ptr = call(&mut store, &instance, "read", b"data/empty.txt");
     assert!(ptr > 0, "an existing empty file is not a failure");
     assert_eq!(lp_len(&mut store, &instance, ptr), 0);
 
     let full = dir.join("full.txt");
     std::fs::write(&full, "abc").unwrap();
-    let ptr = call(
-        &mut store,
-        &instance,
-        "read",
-        b"data/full.txt",
-    );
+    let ptr = call(&mut store, &instance, "read", b"data/full.txt");
     assert!(ptr > 0);
     assert_eq!(lp_len(&mut store, &instance, ptr), 3);
 }
@@ -133,15 +123,7 @@ fn file_delete_of_a_missing_file_succeeds() {
 
     let f = dir.join("f.txt");
     std::fs::write(&f, "x").unwrap();
-    assert_eq!(
-        call(
-            &mut store,
-            &instance,
-            "delete",
-            b"data/f.txt"
-        ),
-        1
-    );
+    assert_eq!(call(&mut store, &instance, "delete", b"data/f.txt"), 1);
     assert!(!f.exists());
 
     // Not a file (a directory): a real failure.

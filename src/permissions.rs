@@ -154,7 +154,9 @@ pub fn parse_folders(wasm_bytes: &[u8]) -> host_bridge::FolderTable {
 
     for payload in Parser::new(0).parse_all(wasm_bytes) {
         match payload {
-            Ok(Payload::CustomSection(section)) if section.name() == host_bridge::FOLDERS_SECTION_NAME => {
+            Ok(Payload::CustomSection(section))
+                if section.name() == host_bridge::FOLDERS_SECTION_NAME =>
+            {
                 return host_bridge::FolderTable::from_section(Some(section.data()));
             }
             Ok(_) => continue,

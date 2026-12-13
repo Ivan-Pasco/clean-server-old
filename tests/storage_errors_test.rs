@@ -139,8 +139,7 @@ fn every_failure_is_reported_through_last_error() {
     assert!(rig.last_error().starts_with("unavailable: "));
 
     unsafe { std::env::set_var("FRAME_STORAGE_ROOT", root.path()) };
-    rig.store.data_mut().folders =
-        std::sync::Arc::new(host_bridge::FolderTable::default_table());
+    rig.store.data_mut().folders = std::sync::Arc::new(host_bridge::FolderTable::default_table());
 
     // Success clears the error.
     assert_eq!(rig.do_write("uploads/a.txt", b"hello"), 0);
