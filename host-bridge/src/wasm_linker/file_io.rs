@@ -198,9 +198,10 @@ const FS_WRITE_BLOCKED_PREFIXES: &[&str] = &["/proc", "/sys", "/dev"];
 fn classify_io_error(e: &std::io::Error, path: &str) -> FsError {
     use std::io::ErrorKind;
     match e.kind() {
-        ErrorKind::PermissionDenied => {
-            FsError::new(FsCase::PermissionDenied, format!("permission denied for {}", path))
-        }
+        ErrorKind::PermissionDenied => FsError::new(
+            FsCase::PermissionDenied,
+            format!("permission denied for {}", path),
+        ),
         ErrorKind::NotFound => FsError::new(FsCase::NotFound, format!("no file at {}", path)),
         _ => {
             #[cfg(unix)]
@@ -397,9 +398,8 @@ fn resolve_in_folder(folder: &Folder, rest: &Path, access: Access) -> Result<Pat
     }
 
     let requested = canonical_root.join(rest);
-    let canonical_target = canonicalize_lenient(&requested).ok_or_else(|| {
-        FsError::new(FsCase::Io, format!("cannot resolve {}", rest.display()))
-    })?;
+    let canonical_target = canonicalize_lenient(&requested)
+        .ok_or_else(|| FsError::new(FsCase::Io, format!("cannot resolve {}", rest.display())))?;
     if !canonical_target.starts_with(&canonical_root)
         || under_blocked_system_prefix(&canonical_target)
     {
@@ -418,7 +418,10 @@ fn parse_file_path<'t>(
     rule: Rest,
 ) -> Result<(&'t Folder, PathBuf), FsError> {
     if path.contains('\0') {
-        return Err(FsError::new(FsCase::InvalidPath, "path contains a NUL byte"));
+        return Err(FsError::new(
+            FsCase::InvalidPath,
+            "path contains a NUL byte",
+        ));
     }
     if path.is_empty() {
         return Err(FsError::new(FsCase::InvalidPath, "empty path"));
@@ -547,11 +550,17 @@ fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), FsError> {
 fn read_target(target: &Path, shown: &str) -> Result<Vec<u8>, FsError> {
     match fs::metadata(target) {
         Ok(md) if !md.is_file() => {
-            return Err(FsError::new(FsCase::NotFound, format!("no file at {}", shown)))
+            return Err(FsError::new(
+                FsCase::NotFound,
+                format!("no file at {}", shown),
+            ))
         }
         Ok(_) => {}
         Err(e) if io_error_is_absent(&e) => {
-            return Err(FsError::new(FsCase::NotFound, format!("no file at {}", shown)))
+            return Err(FsError::new(
+                FsCase::NotFound,
+                format!("no file at {}", shown),
+            ))
         }
         Err(e) => return Err(classify_io_error(&e, shown)),
     }
@@ -618,7 +627,10 @@ fn check_write_size(len: usize, shown: &str) -> Result<(), FsError> {
         );
         return Err(FsError::new(
             FsCase::TooLarge,
-            format!("{} bytes for {} is over the {} byte write limit", len, shown, cap),
+            format!(
+                "{} bytes for {} is over the {} byte write limit",
+                len, shown, cap
+            ),
         ));
     }
     Ok(())
@@ -759,7 +771,10 @@ fn write_bytes_call<S: WasmStateCore>(
         Some(s) => s,
         None => {
             error!("{}: failed to read path", name);
-            return fail(FsError::new(FsCase::InvalidPath, "path is not readable text"));
+            return fail(FsError::new(
+                FsCase::InvalidPath,
+                "path is not readable text",
+            ));
         }
     };
 
@@ -850,7 +865,10 @@ fn read_bytes_call<S: WasmStateCore>(
         Some(s) => s,
         None => {
             error!("{}: failed to read path", name);
-            api.set(&FsError::new(FsCase::InvalidPath, "path is not readable text"));
+            api.set(&FsError::new(
+                FsCase::InvalidPath,
+                "path is not readable text",
+            ));
             return write_bytes_to_caller(caller, &[]);
         }
     };
@@ -882,7 +900,10 @@ fn file_path_arg<S: WasmStateCore>(
         Some(s) => Some(s),
         None => {
             error!("{}: failed to read path", name);
-            file_error_set(&FsError::new(FsCase::InvalidPath, "path is not readable text"));
+            file_error_set(&FsError::new(
+                FsCase::InvalidPath,
+                "path is not readable text",
+            ));
             None
         }
     }
@@ -927,7 +948,8 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
                 return 0;
             };
             debug!("file_read: path={}", path);
-            let Some(target) = file_resolve(&caller, "file_read", &path, Access::Read, Rest::Required)
+            let Some(target) =
+                file_resolve(&caller, "file_read", &path, Access::Read, Rest::Required)
             else {
                 return 0;
             };
@@ -1150,21 +1172,23 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
     // `<folder>/<rest>` like the calls above.
     // =========================================
 
-    // file_size(string) -> i32 — bytes, -1 on error
+    // file_size(string) -> i64 — bytes, -1 on error (decision 06: i64, so a
+    // file past 2 GB keeps its size)
     linker.func_wrap(
         "env",
         "file_size",
-        |mut caller: Caller<'_, S>, p: i32, l: i32| -> i32 {
+        |mut caller: Caller<'_, S>, p: i32, l: i32| -> i64 {
             file_error_reset();
             let Some(path) = file_path_arg(&mut caller, "file_size", p, l) else {
                 return -1;
             };
-            let Some(target) = file_resolve(&caller, "file_size", &path, Access::Read, Rest::Required)
+            let Some(target) =
+                file_resolve(&caller, "file_size", &path, Access::Read, Rest::Required)
             else {
                 return -1;
             };
             match fs::metadata(&target) {
-                Ok(m) => m.len() as i32,
+                Ok(m) => i64::try_from(m.len()).unwrap_or(i64::MAX),
                 Err(e) => {
                     file_error_set(&classify_io_error(&e, &path));
                     -1
@@ -1173,7 +1197,9 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
         },
     )?;
 
-    // file_list_dir(string) -> ptr (LP string with JSON array of names)
+    // file_list_dir(string) -> ptr (LP string with JSON array of names,
+    // sorted by byte order so every host and run gives the same list;
+    // decision 06)
     linker.func_wrap(
         "env",
         "file_list_dir",
@@ -1182,20 +1208,27 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
             let Some(path) = file_path_arg(&mut caller, "file_list_dir", p, l) else {
                 return write_string_to_caller(&mut caller, "[]");
             };
-            let Some(target) = file_resolve(&caller, "file_list_dir", &path, Access::Read, Rest::Optional)
-            else {
+            let Some(target) = file_resolve(
+                &caller,
+                "file_list_dir",
+                &path,
+                Access::Read,
+                Rest::Optional,
+            ) else {
                 return write_string_to_caller(&mut caller, "[]");
             };
             let names: Vec<String> = match fs::read_dir(&target) {
                 Ok(rd) => rd
                     .filter_map(|e| e.ok())
                     .filter_map(|e| e.file_name().into_string().ok())
-                    .collect(),
+                    .collect::<Vec<String>>(),
                 Err(e) => {
                     file_error_set(&classify_io_error(&e, &path));
                     Vec::new()
                 }
             };
+            let mut names = names;
+            names.sort();
             let json = serde_json::to_string(&names).unwrap_or_else(|_| "[]".to_string());
             write_string_to_caller(&mut caller, &json)
         },
@@ -1210,7 +1243,8 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
             let Some(path) = file_path_arg(&mut caller, "file_mkdir", p, l) else {
                 return 0;
             };
-            let Some(target) = file_resolve(&caller, "file_mkdir", &path, Access::Write, Rest::Optional)
+            let Some(target) =
+                file_resolve(&caller, "file_mkdir", &path, Access::Write, Rest::Optional)
             else {
                 return 0;
             };
@@ -1272,11 +1306,13 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
                 return 0;
             };
             // A rename removes the source, so both sides are writes.
-            let Some(from) = file_resolve(&caller, "file_rename", &src, Access::Write, Rest::Required)
+            let Some(from) =
+                file_resolve(&caller, "file_rename", &src, Access::Write, Rest::Required)
             else {
                 return 0;
             };
-            let Some(to) = file_resolve(&caller, "file_rename", &dst, Access::Write, Rest::Required)
+            let Some(to) =
+                file_resolve(&caller, "file_rename", &dst, Access::Write, Rest::Required)
             else {
                 return 0;
             };
@@ -1295,19 +1331,24 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
         },
     )?;
 
-    // file_is_directory(string) -> boolean
+    // file_is_directory(string) -> i32: 1 a folder, 0 a file or nothing,
+    // -1 a refused path (reason in file_last_error; decision 06)
     linker.func_wrap(
         "env",
         "file_is_directory",
         |mut caller: Caller<'_, S>, p: i32, l: i32| -> i32 {
             file_error_reset();
             let Some(path) = file_path_arg(&mut caller, "file_is_directory", p, l) else {
-                return 0;
+                return -1;
             };
-            let Some(target) =
-                file_resolve(&caller, "file_is_directory", &path, Access::Read, Rest::Optional)
-            else {
-                return 0;
+            let Some(target) = file_resolve(
+                &caller,
+                "file_is_directory",
+                &path,
+                Access::Read,
+                Rest::Optional,
+            ) else {
+                return -1;
             };
             target.is_dir() as i32
         },
@@ -1322,9 +1363,13 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
             let Some(path) = file_path_arg(&mut caller, "file_read_binary", p, l) else {
                 return write_string_to_caller(&mut caller, "");
             };
-            let Some(target) =
-                file_resolve(&caller, "file_read_binary", &path, Access::Read, Rest::Required)
-            else {
+            let Some(target) = file_resolve(
+                &caller,
+                "file_read_binary",
+                &path,
+                Access::Read,
+                Rest::Required,
+            ) else {
                 return write_string_to_caller(&mut caller, "");
             };
             let bytes = match read_target(&target, &path) {
@@ -1364,9 +1409,13 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
                     return 0;
                 }
             };
-            let Some(target) =
-                file_resolve(&caller, "file_write_binary", &path, Access::Write, Rest::Required)
-            else {
+            let Some(target) = file_resolve(
+                &caller,
+                "file_write_binary",
+                &path,
+                Access::Write,
+                Rest::Required,
+            ) else {
                 return 0;
             };
             if let Err(err) = check_write_size(bytes.len(), &path) {
@@ -1395,7 +1444,8 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
             let Some(path) = file_path_arg(&mut caller, "file_rmdir", p, l) else {
                 return 0;
             };
-            let Some(target) = file_resolve(&caller, "file_rmdir", &path, Access::Write, Rest::Required)
+            let Some(target) =
+                file_resolve(&caller, "file_rmdir", &path, Access::Write, Rest::Required)
             else {
                 return 0;
             };
@@ -1537,7 +1587,6 @@ pub fn register_functions<S: WasmStateCore>(linker: &mut Linker<S>) -> BridgeRes
 
     Ok(())
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -2055,7 +2104,11 @@ mod tests {
             std::os::unix::fs::symlink(outside.path(), root.join("link")).unwrap();
             let e = refused("link/secret.txt");
             assert_eq!(e.case, FsCase::InvalidPath);
-            assert!(e.detail.contains("outside the storage root"), "{}", e.detail);
+            assert!(
+                e.detail.contains("outside the storage root"),
+                "{}",
+                e.detail
+            );
         });
     }
 
@@ -2124,7 +2177,10 @@ mod tests {
         with_root(|root| {
             fs::write(root.join("blocker"), b"x").unwrap();
             let t = resolve_allowlisted_path("blocker/child").unwrap();
-            assert_eq!(read_target(&t, "blocker/child").unwrap_err().case, FsCase::NotFound);
+            assert_eq!(
+                read_target(&t, "blocker/child").unwrap_err().case,
+                FsCase::NotFound
+            );
         });
     }
 
@@ -2141,7 +2197,10 @@ mod tests {
                 let t = resolve_allowlisted_path("secret.bin").unwrap();
                 let e = read_target(&t, "secret.bin").unwrap_err();
                 assert_eq!(e.case, FsCase::PermissionDenied);
-                assert_eq!(e.text(), "permissionDenied: permission denied for secret.bin");
+                assert_eq!(
+                    e.text(),
+                    "permissionDenied: permission denied for secret.bin"
+                );
             }
             fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
         });
@@ -2391,13 +2450,17 @@ mod tests {
         // A symlink to a file outside is refused too.
         std::os::unix::fs::symlink(outside.path().join("secret.txt"), n.uploads.join("f")).unwrap();
         assert_eq!(
-            resolve_rw(&n.table, "uploads/f", Access::Read).unwrap_err().case,
+            resolve_rw(&n.table, "uploads/f", Access::Read)
+                .unwrap_err()
+                .case,
             FsCase::OutsideFolders
         );
         // A dangling symlink pointing outside cannot be written through.
         std::os::unix::fs::symlink(outside.path().join("new.txt"), n.uploads.join("d")).unwrap();
         assert_eq!(
-            resolve_rw(&n.table, "uploads/d", Access::Write).unwrap_err().case,
+            resolve_rw(&n.table, "uploads/d", Access::Write)
+                .unwrap_err()
+                .case,
             FsCase::OutsideFolders
         );
         // A symlink that stays inside the folder is fine.
@@ -2508,7 +2571,10 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let p = tmp.path().join("b.dat");
         fs::write(&p, [0xffu8, 0xfe]).unwrap();
-        assert_eq!(read_text_target(&p, "b.dat").unwrap_err().file_text(), "not text");
+        assert_eq!(
+            read_text_target(&p, "b.dat").unwrap_err().file_text(),
+            "not text"
+        );
         assert!(delete_text_target(tmp.path(), "d").is_err());
     }
 
@@ -2523,7 +2589,9 @@ mod tests {
         // A read-only data folder refuses `_fs_*` writes.
         let ro = FolderTable::from_folders(vec![folder("data", "data", true)]);
         assert_eq!(
-            resolve_storage_path(&ro, "x", Access::Write).unwrap_err().write_code(),
+            resolve_storage_path(&ro, "x", Access::Write)
+                .unwrap_err()
+                .write_code(),
             FS_WRITE_ERR_PERMISSION
         );
     }
