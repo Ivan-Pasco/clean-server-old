@@ -723,3 +723,19 @@ fn test_json_nested_object_with_millisecond_timestamp_round_trip() {
     assert_eq!(h.read_i64(at_val as usize + 4), 1_733_400_000_000);
     assert_eq!(h.encode(ptr), src);
 }
+
+/// A JSON number without `.` or exponent is an `integer` (core.md "JSON Type
+/// Mapping", decision 03 3.5), so `-0` is the integer 0; `-0.0` and `-0e1`
+/// stay numbers (clean-server-old#44).
+#[test]
+fn test_json_minus_zero_is_the_integer_zero() {
+    let mut h = H::new();
+    assert_eq!(h.decode_integer("-0"), 0);
+    let ptr = h.decode("[-0, -0.0, -0e1, \"-0\", {\"k\":-0}]");
+    assert!(ptr > 0);
+    assert_eq!(h.encode(ptr), "[0,-0.0,-0.0,\"-0\",{\"k\":0}]");
+    // Invalid numbers that start with `-0` still fail as invalid numbers.
+    for bad in ["[-01]", "[-0.]", "[-0e]", "[--0]"] {
+        assert_eq!(h.decode(bad), -7, "decode({bad:?})");
+    }
+}

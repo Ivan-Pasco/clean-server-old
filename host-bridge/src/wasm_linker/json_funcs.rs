@@ -281,6 +281,8 @@ pub fn parse_json_text(bytes: &[u8]) -> Result<serde_json::Value, i32> {
         debug!("_json_decode_v2: nesting deeper than {}", JSON_MAX_DEPTH);
         return Err(JSON_TOO_DEEP);
     }
+    let unsigned_zero = integer_minus_zero_as_zero(text);
+    let text = unsigned_zero.as_deref().unwrap_or(text);
     let mut de = serde_json::Deserializer::from_str(text);
     de.disable_recursion_limit();
     let parsed = serde::Deserialize::deserialize(&mut de).and_then(|v: serde_json::Value| {
@@ -291,6 +293,41 @@ pub fn parse_json_text(bytes: &[u8]) -> Result<serde_json::Value, i32> {
         debug!("_json_decode_v2: parse error: {}", e);
         json_error_code(&e, text)
     })
+}
+
+/// A JSON number written without `.` or exponent reads as `integer`
+/// (core.md "JSON Type Mapping", decision 03 3.5), so `-0` is the integer
+/// `0`. serde_json reads it as the float `-0.0`; the `-` of every `-0`
+/// number token outside a string is blanked first. The text keeps its
+/// length, so error positions do not move. `None` when nothing changes.
+fn integer_minus_zero_as_zero(text: &str) -> Option<String> {
+    if !text.contains("-0") {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out: Option<Vec<u8>> = None;
+    let mut in_string = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            match b {
+                b'\\' => i += 1,
+                b'"' => in_string = false,
+                _ => {}
+            }
+        } else if b == b'"' {
+            in_string = true;
+        } else if b == b'-'
+            && bytes.get(i + 1) == Some(&b'0')
+            && !matches!(bytes.get(i + 2), Some(b'0'..=b'9' | b'.' | b'e' | b'E'))
+            && !matches!(i.checked_sub(1).map(|p| bytes[p]), Some(b'-'))
+        {
+            out.get_or_insert_with(|| bytes.to_vec())[i] = b' ';
+        }
+        i += 1;
+    }
+    out.map(|v| String::from_utf8(v).expect("only an ASCII byte was replaced"))
 }
 
 /// The JSON failure code (6..=10 for RUN006..RUN010) of a serde_json error.
