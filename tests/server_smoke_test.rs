@@ -246,3 +246,65 @@ fn server_logs_go_to_stderr_not_stdout() {
         "logs must reach stderr; got:\n{err}"
     );
 }
+
+/// POST `size` bytes to `/` and return the status code.
+fn post_body(port: u16, size: usize) -> u16 {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+    rt.block_on(async {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .expect("client")
+            .post(format!("http://127.0.0.1:{port}/"))
+            .body(vec![b'x'; size])
+            .send()
+            .await
+            .map(|r| r.status().as_u16())
+            .expect("POST answered")
+    })
+}
+
+/// `--body-limit N` (MB) is the request body limit (clean-server-old#43):
+/// a 3 MB body passes with `--body-limit 5`, a 2 MB body is refused with
+/// 413 under `--body-limit 1`.
+#[test]
+fn body_limit_flag_sets_the_request_body_limit() {
+    let wasm = wat::parse_str(NOOP_WAT).expect("no-op WAT");
+    for (limit, size, too_large) in [("5", 3 * 1024 * 1024, false), ("1", 2 * 1024 * 1024, true)] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let port = pick_port();
+        let mut child = spawn_server(
+            temp.path(),
+            &wasm,
+            &[
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+                "--body-limit",
+                limit,
+            ],
+        );
+        let up = wait_for_server(
+            &mut child,
+            port,
+            &temp.path().join("server.err"),
+            SERVER_START_TIMEOUT,
+        );
+        let status = up.as_ref().ok().map(|_| post_body(port, size));
+        let (_, err) = stop(child, temp.path());
+        assert!(
+            up.is_ok(),
+            "server did not start: {up:?}\n--- stderr ---\n{err}"
+        );
+        let status = status.unwrap();
+        assert_eq!(
+            status == 413,
+            too_large,
+            "--body-limit {limit} with a {size}-byte body answered {status}"
+        );
+    }
+}

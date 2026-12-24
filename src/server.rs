@@ -17,7 +17,7 @@ use crate::websocket::{SharedWsState, WsRouteHandlers, ws_handle_connection};
 use axum::{
     Router,
     body::{Body, Bytes},
-    extract::{State, WebSocketUpgrade},
+    extract::{DefaultBodyLimit, State, WebSocketUpgrade},
     http::{HeaderMap, Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
@@ -715,7 +715,10 @@ fn build_router(
     let mut app = app
         // Catch-all handler that routes to WASM
         .fallback(handle_request)
-        .with_state(state);
+        .with_state(state)
+        // `--body-limit` replaces axum's 2 MB default for every body
+        // extractor (clean-server-old#43).
+        .layer(DefaultBodyLimit::max(config.body_limit));
 
     // Mount static file directories (take priority over fallback)
     for (prefix, dir) in &static_dirs {
